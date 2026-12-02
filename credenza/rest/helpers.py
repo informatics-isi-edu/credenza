@@ -16,6 +16,7 @@
 from __future__ import annotations
 import os
 import re
+import math
 import json
 import time
 import uuid
@@ -67,12 +68,39 @@ def limit_or_429(limiter, key, detail):
 _client_registry_reload_lock = threading.Lock()
 
 
-def client_registry_mtime(path: str) -> Optional[int]:
-    """Return the registry file's mtime in nanoseconds, or None if it cannot be read."""
+def parse_reload_interval(value) -> float:
+    """Validate CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL: a finite, non-negative number
+    of seconds; unset or 0 turns reloading off. The value arrives JSON-decoded, so
+    booleans and the JSON extensions NaN and Infinity are refused explicitly: NaN would
+    stat the file on every request and Infinity would never reload."""
+    if value is None or value == "":
+        return 0.0
+    if isinstance(value, bool):
+        raise ValueError(f"CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL must be a number of seconds, got {value!r}")
     try:
-        return os.stat(path).st_mtime_ns
+        seconds = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL must be a number of seconds, got {value!r}")
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ValueError(f"CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL must be a finite, non-negative number of "
+                         f"seconds, got {value!r}")
+    return seconds
+
+
+def client_registry_stamp(path: str) -> Optional[tuple]:
+    """Return what identifies a version of the registry file -- (mtime_ns, size, inode)
+    -- or None if it cannot be stat'ed.
+
+    The mtime alone can miss a change: a writer that rewrites the file in place twice
+    within one timestamp tick (coarse filesystem timestamps) leaves the mtime unchanged.
+    The size and inode catch most such rewrites, and an atomic replace (as
+    credenza-manage does) always changes the inode.
+    """
+    try:
+        st = os.stat(path)
     except OSError:
         return None
+    return st.st_mtime_ns, st.st_size, st.st_ino
 
 
 def get_client_registry(app) -> ClientRegistry:
@@ -83,10 +111,10 @@ def get_client_registry(app) -> ClientRegistry:
     so this returns None only in an app built without one, as some tests do.
 
     Reloading is opt-in: with CLIENT_REGISTRY_RELOAD_INTERVAL unset or 0 this returns
-    the registry loaded at startup. When it is set, the registry file's mtime is
-    checked at most once per interval (process-wide, not per request) and the file is
-    reloaded through load_client_registry() whenever the mtime differs from the last
-    one seen. A file that fails to load, including one that disappears between the
+    the registry loaded at startup. When it is set, the registry file is stat'ed at
+    most once per interval (process-wide, not per request) and reloaded through
+    load_client_registry() whenever its stamp (mtime, size, inode) differs from the
+    last one seen. A file that fails to load, including one that disappears between the
     check and the load, is reported once per change and the last good registry keeps
     serving.
 
@@ -111,13 +139,13 @@ def get_client_registry(app) -> ClientRegistry:
         app.config["_CLIENT_REGISTRY_CHECKED_AT"] = now
 
         path = app.config.get("CLIENT_REGISTRY_FILE", "config/client_registry.json")
-        mtime = client_registry_mtime(path)
-        if mtime is None or mtime == app.config.get("_CLIENT_REGISTRY_MTIME"):
+        stamp = client_registry_stamp(path)
+        if stamp is None or stamp == app.config.get("_CLIENT_REGISTRY_STAMP"):
             return app.config.get("CLIENT_REGISTRY")
 
-        # Record the mtime before loading, so a file that fails to load is reported
+        # Record the stamp before loading, so a file that fails to load is reported
         # once rather than at every interval, and is retried when it changes again.
-        app.config["_CLIENT_REGISTRY_MTIME"] = mtime
+        app.config["_CLIENT_REGISTRY_STAMP"] = stamp
         try:
             reloaded = load_client_registry(path, missing_ok=False)
         except Exception as ex:

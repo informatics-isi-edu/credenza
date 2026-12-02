@@ -152,15 +152,16 @@ def test_client_registry_reload_off_by_default(config_root, monkeypatch):
     assert app.config["CLIENT_REGISTRY_RELOAD_INTERVAL"] == 0
 
 
-def test_client_registry_reload_interval_and_startup_mtime(config_root, monkeypatch):
+def test_client_registry_reload_interval_and_startup_stamp(config_root, monkeypatch):
     registry = config_root / "config" / "client_registry.json"
     registry.write_text(json.dumps({"version": "1", "clients": {}}))
     app = load(monkeypatch, CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL="2")
     assert app.config["CLIENT_REGISTRY_RELOAD_INTERVAL"] == 2.0
-    assert app.config["_CLIENT_REGISTRY_MTIME"] == os.stat(registry).st_mtime_ns
+    st = os.stat(registry)
+    assert app.config["_CLIENT_REGISTRY_STAMP"] == (st.st_mtime_ns, st.st_size, st.st_ino)
 
 
-@pytest.mark.parametrize("value", ["soon", "-1"])
+@pytest.mark.parametrize("value", ["soon", "-1", "NaN", "Infinity", "-Infinity", "true", "[1]"])
 def test_client_registry_reload_interval_rejects_bad_values(config_root, monkeypatch, value):
     with pytest.raises(ValueError, match="CLIENT_REGISTRY_RELOAD_INTERVAL"):
         load(monkeypatch, CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL=value)

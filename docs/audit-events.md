@@ -177,8 +177,10 @@ event through `session_id`. The session's permissions at time T are those in its
 ## Client registry reload
 
 With `CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL` set (see `configuration.md`), Credenza reloads
-`client_registry.json` when its modification time changes and writes one of two events. Neither
-is about a session or a request, so neither carries `session_id`, `client_ip` or `user_agent`.
+`client_registry.json` when the file changes and writes one of two events. Neither is about a
+session, so neither carries `session_id`. The check runs inside whichever request finds it due, so
+both carry that request's `client_ip` and `user_agent`; these identify the request that happened to
+trigger the reload, not who changed the file.
 
 | Event                           | Written when                                                                                                  | Fields                  |
 |---------------------------------|---------------------------------------------------------------------------------------------------------------|-------------------------|

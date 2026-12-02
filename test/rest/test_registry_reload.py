@@ -26,7 +26,7 @@ from credenza.api.auth.client.client_registry import load_client_registry
 from credenza.api.common.grant_type import GrantType
 import credenza.rest.helpers as helpers_mod
 import credenza.rest.token as token_mod
-from credenza.rest.helpers import client_registry_mtime, get_client_registry
+from credenza.rest.helpers import client_registry_stamp, get_client_registry
 
 INTERVAL = 2.0
 SECRET = "s3cret-value"
@@ -72,7 +72,7 @@ def registry_app(app, tmp_path):
     path = tmp_path / "client_registry.json"
     write_registry(path, {"alpha": client_spec()})
     app.config["CLIENT_REGISTRY_FILE"] = str(path)
-    app.config["_CLIENT_REGISTRY_MTIME"] = client_registry_mtime(str(path))
+    app.config["_CLIENT_REGISTRY_STAMP"] = client_registry_stamp(str(path))
     app.config["CLIENT_REGISTRY"] = load_client_registry(str(path))
     app.config["CLIENT_REGISTRY_RELOAD_INTERVAL"] = INTERVAL
     app.config["_CLIENT_REGISTRY_CHECKED_AT"] = time.monotonic()
@@ -128,6 +128,17 @@ def test_older_mtime_also_reloads(registry_app):
     write_registry(app.registry_path, {"gamma": client_spec()}, bump_ns=-10**9)
     elapse(app)
     assert set(get_client_registry(app).clients) == {"gamma"}
+
+
+def test_change_with_unchanged_mtime_detected(registry_app):
+    """A rewrite within one timestamp tick keeps the mtime; the size still differs."""
+    app = registry_app
+    before = os.stat(app.registry_path)
+    write_registry(app.registry_path, {"alpha": client_spec(), "beta": client_spec()})
+    os.utime(app.registry_path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert os.stat(app.registry_path).st_mtime_ns == before.st_mtime_ns
+    elapse(app)
+    assert "beta" in get_client_registry(app).clients
 
 
 def test_invalid_file_keeps_last_good_and_reports_once(registry_app, caplog):
@@ -189,8 +200,9 @@ def test_file_vanishing_mid_reload_keeps_last_good(registry_app, caplog, monkeyp
     """
     app = registry_app
     original = app.config["CLIENT_REGISTRY"]
-    changed_mtime = app.config["_CLIENT_REGISTRY_MTIME"] + 10**9
-    monkeypatch.setattr(helpers_mod, "client_registry_mtime", lambda path: changed_mtime)
+    mtime, size, inode = app.config["_CLIENT_REGISTRY_STAMP"]
+    changed = (mtime + 10**9, size, inode)
+    monkeypatch.setattr(helpers_mod, "client_registry_stamp", lambda path: changed)
     app.registry_path.unlink()
     elapse(app)
     with caplog.at_level(logging.INFO):
