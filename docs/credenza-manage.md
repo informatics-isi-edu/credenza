@@ -219,9 +219,12 @@ whole and would otherwise erase the robot's secret from:
 ```
 
 An entry names its secret inline (`client_secret`) or in a file (`client_secret_file`),
-and may give a `token_url` (default `https://<host>/authn/token`). For a host with an
-entry, deriva-py's `get_credential()` returns it, and a `DerivaBinding` uses the renewing
-credential in preference to any token stored for that host. Every writer of the file
+and may give a `token_url` (default `<scheme>://<host>/authn/token`, following the
+binding's scheme). For a host with an entry, deriva-py's `get_credential()` returns it,
+and a `DerivaBinding` uses the renewing credential in preference to any token stored
+for that host. So a daemon that builds its catalog with
+`ErmrestCatalog("https", host, catalog_id, credentials=get_credential(host))` (or any
+other `DerivaBinding`) becomes a renewing robot with no code change. Every writer of the file
 (this tool and deriva-py's `install-robot`) holds an exclusive lock on
 `client-credentials.json.lock` while it reads and changes the file, then replaces the
 file in one step, so a reader never sees it half written. A file of another `version` is
@@ -277,6 +280,20 @@ An entry that reads its secret from a file must have that file updated in the sa
 command (`--secret-out`), or the rotation is refused before anything changes: a robot
 left with the old secret fails at its next renewal. A running robot picks up the new
 secret at its next renewal.
+
+What a robot does when it cannot get a token, as its log shows it (logger
+`deriva.core.utils.credenza_auth_utils`):
+
+- **A renewal fails** (Credenza unreachable, the client disabled, a rotation the robot
+  has not seen): each failure is logged at ERROR. The robot keeps using its current
+  token, which still has a fifth of its lifetime left, and retries after a minute (or
+  half the time left, if that is shorter).
+- **The token runs out** with renewals still failing: requests fail. The robot tries
+  again once a minute, and requests in between fail at once without contacting
+  Credenza. The first success restores it, with no restart.
+
+Disabling a robot's client therefore stops it within its token's lifetime (at most a
+day at the server default), with ERROR lines from the first failed renewal on.
 
 The robot's tokens are never copied into the bdbag keychain, which bag tools read: a
 copy would be revoked at the robot's next renewal. A robot that fetches bags gets a

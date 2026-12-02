@@ -1,6 +1,16 @@
 # ADR-0009: Modernizing the DERIVA Session Contract (Retiring `ENABLE_LEGACY_API`)
 
-**Status:** Discussion / Proposed (2026-06-12)
+## 1. Status
+
+**Proposed (Tabled)**
+Decision Date: 2026-06-12
+
+### Review History
+
+| Date       | Status   | Notes                                                                                     |
+|------------|----------|-------------------------------------------------------------------------------------------|
+| 2026-06-12 | Proposed | Initial draft for discussion; the open analysis (Section 5) tabled for a future session    |
+| 2026-11-19 | Proposed | Section 8 added: strategies for the end state after legacy mode, still under discussion   |
 
 **Related:** [credenza-flow.md](credenza-flow.md) (general auth/session flows),
 [security_model.md](security_model.md) (broker model, audience isolation, no token passthrough),
@@ -8,7 +18,7 @@
 
 ---
 
-## 1. Context
+## 2. Context
 
 Credenza can present itself to DERIVA as a drop-in, **webauthn2-compatible** authentication
 and session-broker service, so existing DERIVA consumers (ermrest, hatrac, Chaise, deriva-py,
@@ -98,7 +108,7 @@ its client tool) driven concurrently. Credenza already has the modern path.
 
 ---
 
-## 2. Scope decisions (settled)
+## 3. Scope decisions (settled)
 
 | # | Question | Decision |
 |---|----------|----------|
@@ -111,7 +121,7 @@ its client tool) driven concurrently. Credenza already has the modern path.
 
 ---
 
-## 3. Recommended approach: an additive (superset) `/session` document
+## 4. Recommended approach: an additive (superset) `/session` document
 
 Given "keep the flow + modernize the shape + all consumers must move," neither a flag-day swap
 (too risky across every consumer at once) nor a second endpoint/flow (violates "keep the flow")
@@ -140,14 +150,14 @@ Properties:
 
 ---
 
-## 4. Open analysis required before implementation
+## 5. Open analysis required before implementation
 
-> **Status (2026-06-12): TABLED for a future session.** Sections 4.1 (per-consumer inventory) and
-> 4.2 (per-provider identity-continuity matrix) are the gating analyses for Phase 1 and are not yet
+> **Status (2026-06-12): TABLED for a future session.** Sections 5.1 (per-consumer inventory) and
+> 5.2 (per-provider identity-continuity matrix) are the gating analyses for Phase 1 and are not yet
 > done. Completing them requires reading the consumer-side repos (ermrest, hatrac, the webauthn2
 > client library, Chaise, deriva-py). Pick this up before any Phase 1 implementation.
 
-### 4.1 Per-consumer inventory (TODO)
+### 5.1 Per-consumer inventory (TODO)
 Record exactly which session fields each consumer reads, so we know the minimal modern surface
 each must adopt and can sequence the migration.
 
@@ -160,7 +170,7 @@ each must adopt and can sequence the migration.
 | deriva-py | `/authn/session` client block | CLI identity / keychain | (TODO) | `credenza_auth_utils.py` |
 | bdbag keychain | bearer token only | resource fetch auth | n/a | not a session-shape consumer |
 
-### 4.2 Per-provider identity-continuity matrix (TODO -- gates decision #2)
+### 5.2 Per-provider identity-continuity matrix (TODO -- gates decision #2)
 The ACL surface matches on id strings. The question is whether the modern keys carry the **same**
 id strings as legacy `client.id` / `attributes[].id` / `client.identities[]`, per IDP.
 
@@ -176,7 +186,7 @@ The migration must keep the ACL-relevant id strings unchanged where continuity i
 
 ---
 
-## 5. Proposed phasing (draft)
+## 6. Proposed phasing (draft)
 
 1. **Phase 0 -- Inventory.** Complete 4.1 and 4.2. No code change. Gates everything.
 2. **Phase 1 -- Superset emission.** `/session` emits modern keys alongside `client`/`attributes`
@@ -199,9 +209,9 @@ The migration must keep the ACL-relevant id strings unchanged where continuity i
 
 ---
 
-## 6. Open questions
+## 7. Open questions
 
-- **Target end state.** Section 7 collects strategies for what replaces the legacy session lookup,
+- **Target end state.** Section 8 collects strategies for what replaces the legacy session lookup,
   extension and authorization model; it is the working space for choosing among them.
 - **`refresh_upstream` semantics.** Legacy makes every `PUT /session` refresh upstream tokens when
   they are due; augmentation re-runs only on an explicit `refresh_upstream=true`. Do modern
@@ -216,14 +226,14 @@ The migration must keep the ACL-relevant id strings unchanged where continuity i
 
 ---
 
-## 7. Target end state after legacy mode (strategies under discussion)
+## 8. Target end state after legacy mode (strategies under discussion)
 
 This section is a working space for strategies, not decisions. It describes where the session
 contract could end up once `ENABLE_LEGACY_API` and the webauthn2-era consumers are gone, so the
 phasing above has a destination to aim at. Each strategy lists what it would remove, what it would
 cost and what is still open. Nothing here is settled.
 
-### 7.1 Why the current design is convoluted
+### 8.1 Why the current design is convoluted
 
 Four properties of the legacy contract force most of the complexity in Credenza's session code
 today:
@@ -247,7 +257,7 @@ today:
 4. **The legacy document shape is the contract.** The `client` / `attributes` block, the flattened
    identities list and the `webauthn` cookie name all exist for compatibility.
 
-### 7.2 Strategies
+### 8.2 Strategies
 
 #### A. Read-only lookup for resource servers
 
@@ -260,9 +270,9 @@ Resource servers stop extending sessions as a side effect of identifying the cal
   `roles` and `groups`. Adding a `sid` claim (the OIDC name for a session id, not a credential)
   would give resource servers the log-correlation key directly, replacing the `tracking` field.
   - Cost: each resource server needs client credentials, and its session client library changes
-    from parsing `/session` to parsing introspection. It also departs from section 3's
+    from parsing `/session` to parsing introspection. It also departs from section 4's
     single-`/session` approach, so the two would need reconciling.
-- **A2. Read-only `GET /session`.** Keep `/session` as the lookup (consistent with section 3), but
+- **A2. Read-only `GET /session`.** Keep `/session` as the lookup (consistent with section 4), but
   the modern session client library sends `GET`, which never writes. Extension then has to happen
   elsewhere (strategy B).
   - Cost: a smaller consumer change than A1, but `/session` keeps serving two audiences, browsers
@@ -320,7 +330,7 @@ The modern document only: the `identities` map rather than the flattened list, l
 never treated as ACL principals, the cookie name decoupled from `webauthn`, and no
 `refresh_upstream` overloading of the lookup.
 
-- This is the end point of the phasing in section 5; it is listed here so the other strategies can
+- This is the end point of the phasing in section 6; it is listed here so the other strategies can
   assume it.
 
 #### F. Scaling beyond one process
@@ -332,7 +342,7 @@ hosts against a shared store.
 
 - Open: whether horizontal scaling is a real requirement; today it is not expected.
 
-### 7.3 What the end state would remove
+### 8.3 What the end state would remove
 
 - the legacy forced upstream refresh on every `PUT /session`;
 - the lock, 2-second cap and no-write fallback on the frequent lookup path;
@@ -340,9 +350,9 @@ hosts against a shared store.
 - the `tracking` field as a log-correlation workaround;
 - most of the revocation delay for open sessions.
 
-### 7.4 Open questions for this section
+### 8.4 Open questions for this section
 
-- A1 or A2 for resource-server lookup, and how either fits section 3's single-`/session` approach.
+- A1 or A2 for resource-server lookup, and how either fits section 4's single-`/session` approach.
 - Whether a Credenza service identity reading authorization tables (C1) is acceptable in
   principle, or the end state should lean on push from the catalog (C2).
-- Which of these can ride on the phasing in section 5 and which need their own phases.
+- Which of these can ride on the phasing in section 6 and which need their own phases.
