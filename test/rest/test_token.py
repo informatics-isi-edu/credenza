@@ -29,7 +29,7 @@ from credenza.api.auth.client.adapters.adapter import (
 from credenza.api.auth.client.client_registry import ClientRegistry, ClientRecord, AdapterConfig
 from credenza.api.common.errors import OAuthError
 from credenza.api.common.rate_limit import FixedWindowJitterLimiter
-from credenza.api.session.storage.session_store import SessionType
+from credenza.api.session.storage.session_store import SessionType, ISSUED_TO_CLIENT
 
 
 _UNSET = object()  # distinguishes "not passed" from an explicit None override
@@ -1617,6 +1617,111 @@ def test_revoke_happy_path_user_session(app, store):
     assert resp.status_code == 200
     # Session should be gone
     assert store.get_session_by_session_key(skey) == (None, None)
+
+
+def _register(app, *records):
+    app.config["CLIENT_REGISTRY"] = ClientRegistry(version="1", clients={r.client_id: r for r in records})
+
+
+def _revoker(client_id):
+    """A public client that may call /revoke (public clients revoke with client_id alone)."""
+    return make_client_record(client_id=client_id, public=True, allowed_grant_types=["authorization_code"],
+                              allowed_resources=[_RESOURCE_TC])
+
+
+def _service_session_issued_to(store, client_id):
+    sid = store.generate_session_id()
+    skey, _ = store.create_session(
+        session_id=sid, session_type=SessionType.SERVICE, access_token=store.generate_session_key(),
+        userinfo={"sub": "svc1"}, realm="test", metadata={ISSUED_TO_CLIENT: client_id},
+    )
+    return sid, skey
+
+
+def test_revoke_by_issuing_client(app, store):
+    _register(app, _revoker("owner"))
+    _, skey = _service_session_issued_to(store, "owner")
+    with app.test_client() as c:
+        resp = c.post("/revoke", data={"client_id": "owner", "token": skey})
+    assert resp.status_code == 200
+    assert store.get_session_by_session_key(skey) == (None, None)
+
+
+def test_revoke_by_another_client_refused(app, store, caplog):
+    """RFC 7009 sec. 2.1: a token issued to one client cannot be revoked by another."""
+    _register(app, _revoker("owner"), _revoker("other"))
+    sid, skey = _service_session_issued_to(store, "owner")
+    with caplog.at_level(logging.INFO):
+        with app.test_client() as c:
+            resp = c.post("/revoke", data={"client_id": "other", "token": skey})
+    assert resp.status_code == 401
+    assert store.get_session_by_session_key(skey)[0] == sid  # still live
+    [mismatch] = _audit_records(caplog, "revoke_token_client_mismatch")
+    assert mismatch["client_id"] == "other" and mismatch["issued_to_client_id"] == "owner"
+    assert not _audit_records(caplog, "token_revoked")
+
+
+def test_revoke_older_service_session_checked_through_auth_context(app, store):
+    """A client_credentials session from before ISSUED_TO_CLIENT was recorded still names
+    its client in auth_context, so it gets the ownership check too."""
+    _register(app, _revoker("owner"), _revoker("other"))
+    sid = store.generate_session_id()
+    skey, _ = store.create_session(
+        session_id=sid, session_type=SessionType.SERVICE, access_token=store.generate_session_key(),
+        userinfo={"sub": "svc1"}, realm="test",
+        metadata={"auth_context": {"name": "client_secret", "client_id": "owner"}},
+    )
+    with app.test_client() as c:
+        assert c.post("/revoke", data={"client_id": "other", "token": skey}).status_code == 401
+        assert c.post("/revoke", data={"client_id": "owner", "token": skey}).status_code == 200
+
+
+def test_revoke_session_without_recorded_client_by_any_client(app, store):
+    """Browser logins, and sessions created before the issuing client was recorded,
+    stay revocable by any registered client presenting them."""
+    _register(app, _revoker("anyone"))
+    _, skey = _create_user_session(store)
+    with app.test_client() as c:
+        resp = c.post("/revoke", data={"client_id": "anyone", "token": skey})
+    assert resp.status_code == 200
+    assert store.get_session_by_session_key(skey) == (None, None)
+
+
+def test_revoke_unregistered_client_refused(app, store):
+    app.config["ALLOW_UNREGISTERED_CLIENTS"] = True
+    _register(app)
+    _, skey = _service_session_issued_to(store, "owner")
+    with app.test_client() as c:
+        resp = c.post("/revoke", data={"client_id": "nobody", "token": skey})
+    assert resp.status_code == 401
+
+
+def test_client_credentials_session_records_issuing_client(app):
+    subj = Subject(provider="client_secret", subject_id="svc-rec")
+    adapter = StubAdapter(result=AdapterResult(subject=subj, additional_claims={}, auth_context={}))
+    _register(app, make_client_record("svc-rec", allowed_resources=["urn:svc:r1"],
+                                      default_resources=["urn:svc:r1"], adapter_instance=adapter))
+    app.config["IDP_CLAIM_MAPS"] = {}
+    with app.test_client() as c:
+        resp = c.post("/token", data={"client_id": "svc-rec",
+                                      "grant_type": token_mod.GrantType.CLIENT_CREDENTIALS.value})
+    _, session = app.config["SESSION_STORE"].get_active_session_by_session_key(resp.get_json()["access_token"])
+    assert session.session_metadata.system[ISSUED_TO_CLIENT] == "svc-rec"
+
+
+def test_token_exchange_session_records_issuing_client(app, store):
+    _make_exchange_client(app)
+    _, skey = _create_subject_session(store)
+    with app.test_client() as c:
+        resp = c.post("/token", data={
+            "client_id":          "exchange-client",
+            "grant_type":         _TOKEN_EXCHANGE_GRANT,
+            "subject_token":      skey,
+            "subject_token_type": _TOKEN_TYPE_ACCESS,
+        })
+    assert resp.status_code == 200
+    _, derived = store.get_active_session_by_session_key(resp.get_json()["access_token"])
+    assert derived.session_metadata.system[ISSUED_TO_CLIENT] == "exchange-client"
 
 
 def test_revoke_happy_path_service_session(app, store):

@@ -158,6 +158,8 @@ Endpoint:
 
 Implements:
 
+-   Confidential client authentication (RFC 7662 sec. 2.1): public and unregistered
+    clients are refused with 401, since they hold no credential
 -   Opaque token validation
 -   Audience validation via `allowed_resources` intersection
 -   Per-client resource gating via `allowed_introspection_resources`
@@ -238,8 +240,15 @@ Endpoint:
 Implements:
 
 -   Revocation of opaque session tokens
--   Confidential clients authenticate; public clients provide `client_id`
--   Returns HTTP 200 on all outcomes (including unknown tokens), per RFC 7009
+-   Confidential clients authenticate; public clients provide `client_id`;
+    unregistered clients are refused with 401
+-   A token may be revoked only by the client it was issued to (RFC 7009 sec. 2.1):
+    sessions record the issuing client (device, authorization code,
+    client_credentials and token exchange flows), and another client is refused with
+    401 `unauthorized_client`. A session that records no client (a browser login, or
+    one created before the issuing client was recorded) may be revoked by any
+    registered client presenting it
+-   Otherwise returns HTTP 200 on all outcomes (including unknown tokens), per RFC 7009
 
 ------------------------------------------------------------------------
 

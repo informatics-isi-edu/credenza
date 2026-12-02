@@ -18,7 +18,7 @@ import logging
 from typing import Dict, Optional, List, Any
 from flask import Blueprint, request, jsonify, abort, current_app
 from ..telemetry import audit_event, audit_identity
-from ..api.session.storage.session_store import SessionStore, SessionType
+from ..api.session.storage.session_store import SessionStore, SessionType, ISSUED_TO_CLIENT
 from ..api.auth.client.client_registry import ClientRegistry, ClientRecord, DEFAULT_CLIENT_AUTH_MAX_SESSION_TTL
 from ..api.auth.client.adapters.adapter import ProofContext, AdapterResult
 from ..api.common.errors import OAuthError
@@ -128,8 +128,12 @@ def revoke_token():
     client_registry: ClientRegistry = get_client_registry(current_app)
     proof_ctx = ProofContext(request.form.to_dict(flat=False), dict(request.headers))
 
-    # Identify the client (registered and enabled).
+    # Identify the client (registered and enabled). An unregistered client admitted by
+    # ALLOW_UNREGISTERED_CLIENTS cannot be matched to the client a token was issued to.
     client_rec = validate_client(client_registry, proof_ctx)
+    if client_rec is None:
+        audit_event("revoke_token_unregistered_client", request_id=get_request_id())
+        abort(401, description=OAuthError.UNAUTHORIZED_CLIENT)
     client_id = client_rec.client_id
     limits = current_app.extensions.get("rate_limits", {})
 
@@ -157,6 +161,24 @@ def revoke_token():
         audit_event("revoke_token_not_found",
                     request_id=get_request_id(), client_id=client_id)
         return current_app.response_class(status=200)
+
+    # RFC 7009 sec. 2.1: the token must have been issued to the client revoking it. A
+    # session records the client it was issued to; one that records none (a browser
+    # login, or a session created before this was recorded) may be revoked by any
+    # registered client presenting it.
+    system_md = session.session_metadata.system
+    issued_to = system_md.get(ISSUED_TO_CLIENT)
+    if not issued_to:
+        # client_credentials sessions created before ISSUED_TO_CLIENT was recorded name
+        # their client in the adapter's auth_context (both built-in adapters set it)
+        auth_context = system_md.get("auth_context")
+        if isinstance(auth_context, dict):
+            issued_to = auth_context.get("client_id")
+    if issued_to and issued_to != client_id:
+        audit_event("revoke_token_client_mismatch",
+                    request_id=get_request_id(), session_id=sid, client_id=client_id,
+                    issued_to_client_id=issued_to)
+        abort(401, description=OAuthError.UNAUTHORIZED_CLIENT)
 
     # revoke any dependent tokens (primary sessions only) and delete the session
     end_session(sid, session, revoke=session.is_primary())
@@ -211,7 +233,7 @@ def _handle_client_credentials_grant(proof_ctx: ProofContext,
     sub = ar.subject.to_sub()
     auth_context = ar.auth_context
     adapter_additional_claims = ar.additional_claims
-    metadata: Dict[str, Any] = {"auth_context": auth_context}
+    metadata: Dict[str, Any] = {"auth_context": auth_context, ISSUED_TO_CLIENT: client_id}
     if ar.namespace is not None:
         metadata["namespace"] = ar.namespace
 
@@ -650,6 +672,7 @@ def _handle_token_exchange_grant(proof_ctx: ProofContext,
         expires_at=int(time.time()) + ttl,
         session_ttl=ttl,
         absolute_session_lifetime_secs=ttl,
+        metadata={ISSUED_TO_CLIENT: client_id},
     )
 
     audit_event(

@@ -20,7 +20,7 @@ from urllib.parse import urlparse, parse_qs
 from credenza.rest import authorize as az
 from credenza.rest import login as lf
 from credenza.api.auth.client.client_registry import ClientRegistry, ClientRecord
-from credenza.api.session.storage.session_store import SessionType
+from credenza.api.session.storage.session_store import SessionType, ISSUED_TO_CLIENT
 
 
 # ---------------------------------------------------------------------------
@@ -387,6 +387,8 @@ def test_callback_oauth_session_has_resources(client, store):
     session = store.get_session_data(sid)
     assert session is not None
     assert _RESOURCE in session.allowed_resources
+    # issued to the OAuth client, so only that client may revoke it (/revoke)
+    assert session.session_metadata.system.get(ISSUED_TO_CLIENT) == "test-client"
 
 
 def test_callback_oauth_state_consumed(client, store):

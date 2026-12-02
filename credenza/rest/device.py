@@ -23,7 +23,7 @@ from ..telemetry import audit_event, audit_identity_snapshot
 from ..telemetry.audit.attributes import audit_session_attributes
 from ..api.common.crypto import generate_nonce
 from ..api.common.errors import OAuthError
-from ..api.session.storage.session_store import SessionType
+from ..api.session.storage.session_store import SessionType, ISSUED_TO_CLIENT
 from ..api.auth.client.adapters.adapter import ProofContext
 from ..api.common.util import (
     get_realm,
@@ -321,6 +321,8 @@ def device_callback():
         "access_token_expires_at":  tokens.get("expires_at"),
         "refresh_token_expires_at": absolute_expires_at
     }
+    if flow.get("client_id"):
+        metadata[ISSUED_TO_CLIENT] = flow["client_id"]
 
     # Augment the session, if applicable
     userinfo, additional_tokens, enrichment = augment_session(tokens, realm, userinfo, metadata)

@@ -54,7 +54,8 @@ class _StubAdapter(AdapterInterface):
     def authenticate(self, proof_context, allowed_methods=None):
         if not self._succeed:
             raise AdapterAuthError("bad credentials", status=401, error_code=OAuthError.UNAUTHORIZED_CLIENT)
-        return AdapterResult(subject=Subject(sub="svc1"), auth_context={}, additional_claims={})
+        return AdapterResult(subject=Subject(provider="stub", subject_id="svc1"), auth_context={},
+                             additional_claims={})
 
 
 def _make_public_client(client_id, *, allowed_introspection_resources=None):
@@ -171,33 +172,55 @@ def test_introspect_confidential_client_bad_creds_returns_401(app, client, live_
     assert resp.status_code == 401
 
 
+def test_introspect_public_client_refused(app, client, live_token, caplog):
+    """A public client cannot authenticate, so it may not introspect (RFC 7662 sec. 2.1),
+    even for a valid token it presents."""
+    import logging
+    _set_registry(app, _make_public_client("pub"))
+    with caplog.at_level(logging.INFO):
+        resp = client.post("/introspect", data={"client_id": "pub", "token": live_token})
+    assert resp.status_code == 401
+    assert "active" not in (resp.get_json() or {})
+    events = [r.msg.get("event") for r in caplog.records if isinstance(r.msg, dict)]
+    assert "introspect_public_client_refused" in events
+    assert "introspect_token_active" not in events
+
+
+def test_introspect_unregistered_client_refused(app, client, live_token):
+    """ALLOW_UNREGISTERED_CLIENTS admits unknown client_ids elsewhere; introspection still
+    requires a registered, authenticated client (this used to be a 500)."""
+    app.config["ALLOW_UNREGISTERED_CLIENTS"] = True
+    resp = client.post("/introspect", data={"client_id": "nobody", "token": live_token})
+    assert resp.status_code == 401
+
+
 # ---------------------------------------------------------------------------
 # Tests: token lookup
 # ---------------------------------------------------------------------------
 
 def test_introspect_missing_token_returns_inactive(app, client):
-    _set_registry(app, _make_public_client("rs"))
+    _set_registry(app, _make_confidential_client("rs"))
     resp = client.post("/introspect", data={"client_id": "rs"})
     assert resp.status_code == 200
     assert resp.get_json()["active"] is False
 
 
 def test_introspect_empty_token_returns_inactive(app, client):
-    _set_registry(app, _make_public_client("rs"))
+    _set_registry(app, _make_confidential_client("rs"))
     resp = client.post("/introspect", data={"client_id": "rs", "token": "   "})
     assert resp.status_code == 200
     assert resp.get_json()["active"] is False
 
 
 def test_introspect_unknown_token_returns_inactive(app, client):
-    _set_registry(app, _make_public_client("rs"))
+    _set_registry(app, _make_confidential_client("rs"))
     resp = client.post("/introspect", data={"client_id": "rs", "token": "does-not-exist"})
     assert resp.status_code == 200
     assert resp.get_json()["active"] is False
 
 
 def test_introspect_expired_token_returns_inactive(app, client, store):
-    _set_registry(app, _make_public_client("rs"))
+    _set_registry(app, _make_confidential_client("rs"))
     now = int(time.time())
     # Create session with expires_at in the past
     skey, _ = store.create_session(
@@ -221,14 +244,14 @@ def test_introspect_expired_token_returns_inactive(app, client, store):
 # ---------------------------------------------------------------------------
 
 def test_introspect_active_token_returns_200(app, client, live_token):
-    _set_registry(app, _make_public_client("rs"))
+    _set_registry(app, _make_confidential_client("rs"))
     resp = client.post("/introspect", data={"client_id": "rs", "token": live_token})
     assert resp.status_code == 200
     assert resp.get_json()["active"] is True
 
 
 def test_introspect_active_includes_rfc7662_fields(app, client, live_token):
-    _set_registry(app, _make_public_client("rs"))
+    _set_registry(app, _make_confidential_client("rs"))
     body = client.post("/introspect", data={"client_id": "rs", "token": live_token}).get_json()
     assert body["active"] is True
     assert body["iss"] == "https://authn.example.com/authn"
@@ -242,7 +265,7 @@ def test_introspect_active_includes_rfc7662_fields(app, client, live_token):
 
 def test_introspect_iss_is_credenza_not_idp(app, client, live_token):
     """iss in response must be Credenza's BASE_URL, not the upstream IDP issuer."""
-    _set_registry(app, _make_public_client("rs"))
+    _set_registry(app, _make_confidential_client("rs"))
     body = client.post("/introspect", data={"client_id": "rs", "token": live_token}).get_json()
     assert body["iss"] == "https://authn.example.com/authn"
     assert body["iss"] != "https://idp.example.com"
@@ -250,7 +273,7 @@ def test_introspect_iss_is_credenza_not_idp(app, client, live_token):
 
 def test_introspect_userinfo_claims_present(app, client, live_token):
     """Identity-model claims from the session are included in the response."""
-    _set_registry(app, _make_public_client("rs"))
+    _set_registry(app, _make_confidential_client("rs"))
     body = client.post("/introspect", data={"client_id": "rs", "token": live_token}).get_json()
     assert body["email"] == "user42@example.com"
 
@@ -287,7 +310,7 @@ def rich_token(store):
 
 def test_introspect_returns_identity_model_not_upstream_passthrough(app, client, rich_token):
     """Upstream claims outside the identity model are not returned by default."""
-    _set_registry(app, _make_public_client("rs"))
+    _set_registry(app, _make_confidential_client("rs"))
     body = client.post("/introspect", data={"client_id": "rs", "token": rich_token}).get_json()
     assert body["active"] is True
     assert body["preferred_username"] == "user42"
@@ -305,7 +328,7 @@ def test_introspect_returns_identity_model_not_upstream_passthrough(app, client,
 
 def test_introspect_include_claims_adds_configured_claims(app, client, rich_token):
     """introspection_include_claims adds the named claims; absent ones are omitted."""
-    rec = replace(_make_public_client("rs"), introspection_include_claims=["department", "txn", "absent"])
+    rec = replace(_make_confidential_client("rs"), introspection_include_claims=["department", "txn", "absent"])
     _set_registry(app, rec)
     body = client.post("/introspect", data={"client_id": "rs", "token": rich_token}).get_json()
     assert body["department"] == "Research Computing"
@@ -317,7 +340,7 @@ def test_introspect_include_claims_adds_configured_claims(app, client, rich_toke
 def test_introspect_include_claims_resolved_through_claim_map(app, client, rich_token):
     """Included claims resolve through the realm claim map, like the identity model."""
     app.config["IDP_CLAIM_MAPS"] = {"default": {"org_unit": ["department"]}}
-    rec = replace(_make_public_client("rs"), introspection_include_claims=["org_unit"])
+    rec = replace(_make_confidential_client("rs"), introspection_include_claims=["org_unit"])
     _set_registry(app, rec)
     body = client.post("/introspect", data={"client_id": "rs", "token": rich_token}).get_json()
     assert body["org_unit"] == "Research Computing"
@@ -339,7 +362,7 @@ def test_client_record_normalizes_include_claims():
 
 def test_introspect_gating_no_intersection_returns_inactive(app, client, live_token):
     """Client with allowed_introspection_resources that don't match the token."""
-    _set_registry(app, _make_public_client("rs",
+    _set_registry(app, _make_confidential_client("rs",
         allowed_introspection_resources=["https://other.example.com"]))
     resp = client.post("/introspect", data={"client_id": "rs", "token": live_token})
     assert resp.get_json()["active"] is False
@@ -347,7 +370,7 @@ def test_introspect_gating_no_intersection_returns_inactive(app, client, live_to
 
 def test_introspect_gating_with_intersection_allowed(app, client, live_token):
     """Client whose allowed_introspection_resources intersects the token's resources."""
-    _set_registry(app, _make_public_client("rs",
+    _set_registry(app, _make_confidential_client("rs",
         allowed_introspection_resources=["https://rs.example.com"]))
     resp = client.post("/introspect", data={"client_id": "rs", "token": live_token})
     assert resp.get_json()["active"] is True
@@ -355,7 +378,7 @@ def test_introspect_gating_with_intersection_allowed(app, client, live_token):
 
 def test_introspect_gating_empty_means_no_restriction(app, client, live_token):
     """Client with empty allowed_introspection_resources can introspect any token."""
-    _set_registry(app, _make_public_client("rs", allowed_introspection_resources=[]))
+    _set_registry(app, _make_confidential_client("rs", allowed_introspection_resources=[]))
     resp = client.post("/introspect", data={"client_id": "rs", "token": live_token})
     assert resp.get_json()["active"] is True
 
@@ -365,7 +388,7 @@ def test_introspect_gating_empty_means_no_restriction(app, client, live_token):
 # ---------------------------------------------------------------------------
 
 def test_introspect_resource_binding_match_allowed(app, client, live_token):
-    _set_registry(app, _make_public_client("rs"))
+    _set_registry(app, _make_confidential_client("rs"))
     resp = client.post("/introspect", data={
         "client_id": "rs", "token": live_token, "resource": "https://rs.example.com"
     })
@@ -373,7 +396,7 @@ def test_introspect_resource_binding_match_allowed(app, client, live_token):
 
 
 def test_introspect_resource_binding_no_match_returns_inactive(app, client, live_token):
-    _set_registry(app, _make_public_client("rs"))
+    _set_registry(app, _make_confidential_client("rs"))
     resp = client.post("/introspect", data={
         "client_id": "rs", "token": live_token, "resource": "https://other.example.com"
     })
@@ -382,7 +405,7 @@ def test_introspect_resource_binding_no_match_returns_inactive(app, client, live
 
 def test_introspect_no_resource_param_skips_binding(app, client, live_token):
     """Without a resource param, resource binding is not enforced."""
-    _set_registry(app, _make_public_client("rs"))
+    _set_registry(app, _make_confidential_client("rs"))
     resp = client.post("/introspect", data={"client_id": "rs", "token": live_token})
     assert resp.get_json()["active"] is True
 
@@ -394,7 +417,7 @@ def test_introspect_no_resource_param_skips_binding(app, client, live_token):
 def test_introspect_legacy_default_resource_matches(app, client, live_token):
     app.config["ENABLE_LEGACY_API"] = True
     app.config["LEGACY_DEFAULT_RESOURCE"] = "https://rs.example.com"
-    _set_registry(app, _make_public_client("rs"))
+    _set_registry(app, _make_confidential_client("rs"))
     resp = client.post("/introspect", data={"client_id": "rs", "token": live_token})
     assert resp.get_json()["active"] is True
 
@@ -402,7 +425,7 @@ def test_introspect_legacy_default_resource_matches(app, client, live_token):
 def test_introspect_legacy_default_resource_no_match_returns_inactive(app, client, live_token):
     app.config["ENABLE_LEGACY_API"] = True
     app.config["LEGACY_DEFAULT_RESOURCE"] = "https://other.example.com"
-    _set_registry(app, _make_public_client("rs"))
+    _set_registry(app, _make_confidential_client("rs"))
     resp = client.post("/introspect", data={"client_id": "rs", "token": live_token})
     assert resp.get_json()["active"] is False
 
@@ -413,7 +436,7 @@ def test_introspect_legacy_default_resource_no_match_returns_inactive(app, clien
 
 def test_introspect_per_client_rate_limit_returns_429(app, client, live_token):
     """Second introspect from the same client within the window is rate-limited."""
-    _set_registry(app, _make_public_client("rs"))
+    _set_registry(app, _make_confidential_client("rs"))
     # Disable the IP decorator so only the per-client check inside the handler fires.
     app.config["ENABLE_RATE_LIMITING"] = False
     app.extensions["rate_limits"]["30_per_min"] = FixedWindowJitterLimiter(limit=1, window_sec=60, seed=42)

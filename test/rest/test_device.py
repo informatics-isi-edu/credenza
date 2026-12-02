@@ -19,7 +19,7 @@ from unittest.mock import Mock
 from flask import g
 from urllib.parse import urlparse, parse_qs
 from credenza.rest import device as df
-from credenza.api.session.storage.session_store import SessionData, SessionType
+from credenza.api.session.storage.session_store import SessionData, SessionType, ISSUED_TO_CLIENT
 from credenza.rest.device import device_callback
 from credenza.api.session.augmentation.base_provider import EnrichmentResult
 from credenza.api.auth.client.client_registry import ClientRegistry, ClientRecord
@@ -185,7 +185,8 @@ def test_device_callback_missing_nonce(client, app, store, monkeypatch):
     assert resp.status_code == 400
 
 
-def test_device_callback_success(client, app, store, monkeypatch, frozen_time):
+@pytest.mark.parametrize("flow_client_id", [None, "cli-app"])
+def test_device_callback_success(client, app, store, monkeypatch, frozen_time, flow_client_id):
     device_code = "D5"
     state = f"{device_code}"
     flow = {
@@ -195,6 +196,8 @@ def test_device_callback_success(client, app, store, monkeypatch, frozen_time):
         "code_verifier": "VERIFIER123",
         "refresh": False,
     }
+    if flow_client_id:
+        flow["client_id"] = flow_client_id
     store.set_device_flow(device_code, flow, ttl=10)
 
     tokens = {
@@ -221,6 +224,8 @@ def test_device_callback_success(client, app, store, monkeypatch, frozen_time):
     sid, session = store.get_session_by_session_key(skey)
     assert isinstance(session, SessionData)
     assert session.access_token == "acc"
+    # the session records the client the device flow was started for, when there was one
+    assert session.session_metadata.system.get(ISSUED_TO_CLIENT) == flow_client_id
 
 
 def test_device_callback_deferred_augmentation(app, base_session, monkeypatch):

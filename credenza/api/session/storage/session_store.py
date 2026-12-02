@@ -38,6 +38,13 @@ class SessionType(str, enum.Enum):
     DERIVED = "derived"
     SERVICE = "service"
 
+# Key in a session's system metadata naming the registered client the session was
+# issued to (device, authorization code, client_credentials and token exchange flows).
+# Browser logins have no client, and sessions created before this was recorded lack
+# it; /revoke lets only the recorded client revoke a session that has one.
+ISSUED_TO_CLIENT = "client_id"
+
+
 @dataclass
 class SessionMetadata:
     system: dict[str, Any] = field(default_factory=dict)

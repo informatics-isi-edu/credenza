@@ -24,7 +24,7 @@ from .helpers import get_cookie_domain, perf_logged, get_client_registry
 from .consent import is_consent_needed
 from ..telemetry import audit_event, audit_identity, audit_identity_snapshot
 from ..telemetry.audit.attributes import audit_session_attributes
-from ..api.session.storage.session_store import TRANSIENT_DATA_TTL, SessionType
+from ..api.session.storage.session_store import TRANSIENT_DATA_TTL, SessionType, ISSUED_TO_CLIENT
 from ..api.common.crypto import generate_nonce
 from ..api.common.util import (
     get_current_session,
@@ -204,6 +204,10 @@ def callback():
 
         # Augment the session, if applicable
         userinfo, additional_tokens, enrichment = augment_session(tokens, realm, userinfo, metadata)
+
+        # an OAuth authorization (as opposed to a browser login) issues the session to a client
+        if is_oauth_flow:
+            metadata[ISSUED_TO_CLIENT] = authn_request_ctx["oauth_client_id"]
 
         sid = store.generate_session_id()
         session_key, session_data = store.create_session(
