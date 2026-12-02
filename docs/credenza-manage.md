@@ -19,6 +19,7 @@ Commands are grouped by what they act on: `credenza-manage <group> <action>`.
 | Group | Actions |
 |-------|---------|
 | `client` | `add`, `update`, `delete`, `list`, `show`, `enable`, `disable`, `rotate-secret`, `set-field`, `unset-field`, `set-claim`, `unset-claim` |
+| `robot` | `add` |
 | `token` | `mint` |
 | `secret` | `hash`, `generate` |
 
@@ -155,7 +156,9 @@ error: the server ignores it and treats the request as anonymous.
 Credential and cookie files are written with mode 0600 (never readable by others, even
 while being written), and an existing file keeps its other entries and, when the tool
 runs as root, its owner, so that minting into a service account's file with `sudo` does
-not take the file away from that account.
+not take the file away from that account. A file the tool creates is the running user's;
+`--owner USER` (as root) gives it, and any directories created for it, to that account
+instead.
 
 A test run is shorter than a token's lifetime, so one `token mint` per identity per run is
 enough. `token mint` does not retry: a failure is reported at once with the HTTP status and
@@ -174,6 +177,66 @@ The generated secret is printed once; give it to the service, which then uses th
 service-login --auth-method client_secret_basic`). The `additional_claims` become the
 session's identity attributes, as a real login's would. The service's subject is
 `urn:credenza:client:auth:client_secret:<client_id>`.
+
+### A Robot Daemon
+
+A robot is a long-running service account process, such as a catalog worker, that must
+stay authenticated for months. No token lives that long, so a robot holds its client
+secret and gets itself a fresh token before each one ends: its deriva-py client renews
+at 80% of the token's lifetime, revokes the token it replaced, and re-reads the secret
+each time, so a rotated secret takes effect without a restart. This needs a deriva-py
+that supports `client-credentials` entries in its credential file.
+
+`robot add` sets up both sides in one step, on the host the robot runs on:
+
+```sh
+sudo credenza-manage robot add curation-bot catalog.example.org \
+    --owner curbot --claims '{"roles": ["curator"]}' --check
+```
+
+- The client gets the `client_credentials` grant, the `client_secret` adapter, and an
+  absolute lifetime of the server's ceiling (86400 s unless raised; `--absolute-lifetime`
+  sets another). Its idle TTL equals that lifetime, so its sessions last the full
+  lifetime however busy or quiet the robot is; it renews about every 19 hours at the
+  default. `client list` shows it as kind `robot`.
+- The secret is generated and never printed. It goes into a `client-credentials` entry
+  for the host in the daemon's deriva-py credential file (`~/.deriva/credential.json`
+  of `--owner`, or `--deriva-cred PATH`), inline by default; other entries in the file
+  are kept. With `--secret-out PATH` the secret goes in a file of its own (mode 0600)
+  that the entry names, which suits secrets mounted from a secret store.
+- `--owner` gives the files, and any directories created for them, to the daemon's
+  account; it needs root.
+- If writing the files fails, the client is removed from the registry again, so a
+  failed run leaves nothing behind.
+- `--check` gets a token with the stored secret, prints the session the robot gets
+  (its identity and attributes), and revokes the token. While the server has not yet
+  reloaded the registry it retries, up to the reload interval plus a margin
+  (`--check-timeout` sets another limit); when the server configuration shows reloading
+  is off, it says at once that the server must be restarted first.
+
+For a robot on another host, `--export PATH` writes a setup bundle (the host, token URL
+and entry, secret inline, mode 0600) instead of local files; copy it to the robot's
+host and install it there with `deriva-credenza-auth-utils install-robot PATH`, which
+deletes the bundle. The bundle carries the secret, so move it as you would the secret.
+
+To rotate a robot's secret, point `client rotate-secret` at where the robot reads it;
+the new secret is then written there and not printed:
+
+```sh
+sudo credenza-manage client rotate-secret curation-bot --deriva-cred ~curbot/.deriva/credential.json
+credenza-manage client rotate-secret curation-bot --secret-out /run/secrets/curation-bot
+credenza-manage client rotate-secret curation-bot --export cb.bundle --hostname catalog.example.org
+```
+
+An entry that reads its secret from a file must have that file updated in the same
+command (`--secret-out`), or the rotation is refused before anything changes: a robot
+left with the old secret fails at its next renewal. A running robot picks up the new
+secret at its next renewal.
+
+The robot's tokens are never copied into the bdbag keychain, which bag tools read: a
+copy would be revoked at the robot's next renewal. A robot that fetches bags gets a
+separate token for that with `deriva-credenza-auth-utils service-login`, which must be
+run again before that token's lifetime runs out.
 
 ### An AWS Role-Based Service
 
@@ -387,7 +450,8 @@ list; prefer the generated secret, `--secret-file`, or the prompt.
 | `client update <id>` | Change the settings given. |
 | `client set-field <id> <field> <json>` / `client unset-field <id> <field>` | Set or remove any field the server reads. |
 | `client set-claim <id> <key> <json>` / `client unset-claim <id> <key>` | Set or remove one `additional_claims` key. |
-| `client rotate-secret <id> [<secret>\|random] [--secret-file PATH]` | Rotate a `client_secret` client's secret. |
+| `client rotate-secret <id> [<secret>\|random] [--secret-file PATH]` | Rotate a `client_secret` client's secret; with `--deriva-cred`, `--secret-out` or `--export`, write it where a robot reads it. |
+| `robot add <id> <host>` | Register a robot and write its daemon's credential entry (or an `--export` bundle). |
 | `client enable <id>` / `client disable <id>` | Allow or stop new tokens for a client. |
 | `client delete <id>` | Remove a client. |
 | `client list` / `client show <id>` | Inspect the registry; secrets are never shown. |

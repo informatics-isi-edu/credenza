@@ -1467,3 +1467,273 @@ def test_default_resource_from_server_configuration(run, registry, monkeypatch):
     assert run("client", "add", "svc")[0] == 0
     entry = read(registry)["clients"]["svc"]
     assert entry["allowed_resources"] == ["urn:example:all"] == entry["default_resources"]
+
+
+# --- robot add (ADR-0010 Sections 3.4, 3.7) ---------------------------------------------
+
+ROBOT_HOST = "catalog.example.org"
+
+
+def robot_cc(cred_path, host=ROBOT_HOST):
+    return json.loads(Path(cred_path).read_text())[host]["client-credentials"]
+
+
+def test_robot_add_inline(run, registry, tmp_path):
+    cred = tmp_path / "home" / ".deriva" / "credential.json"
+    code, out, err = run("robot", "add", "robot1", ROBOT_HOST, "--deriva-cred", str(cred),
+                         "--claims", '{"roles":["curator"]}')
+    assert code == 0 and out == ""
+    entry = read(registry)["clients"]["robot1"]
+    assert entry["kind"] == "robot"
+    assert entry["max_session_ttl_seconds"] == entry["absolute_session_lifetime_seconds"] == 86400
+    assert entry["allowed_grant_types"] == ["client_credentials"]
+    cc = robot_cc(cred)
+    assert set(cc) == {"client_id", "auth_method", "client_secret", "resource"}
+    assert cc["client_id"] == "robot1" and cc["auth_method"] == "client_secret_basic"
+    assert cc["resource"] == [RESOURCE]
+    assert verifies(cc["client_secret"], entry)
+    assert cc["client_secret"] not in out + err  # never printed
+    if sys.platform != "win32":
+        assert stat.S_IMODE(os.stat(cred).st_mode) == 0o600
+    _, out, _ = run("client", "list")
+    assert out.splitlines()[1].split()[:3] == ["robot1", "robot", "client_secret"]
+
+
+def test_robot_add_secret_out(run, registry, tmp_path):
+    cred = tmp_path / "cred.json"
+    secret_file = tmp_path / "secrets" / "robot1"
+    code, out, err = run("robot", "add", "robot1", ROBOT_HOST, "--deriva-cred", str(cred),
+                         "--secret-out", str(secret_file), "--token-url", "https://auth.example.org/authn/token")
+    assert code == 0 and out == ""
+    cc = robot_cc(cred)
+    assert "client_secret" not in cc and cc["client_secret_file"] == str(secret_file.resolve())
+    assert cc["token_url"] == "https://auth.example.org/authn/token"
+    secret = secret_file.read_text().strip()
+    assert verifies(secret, read(registry)["clients"]["robot1"]) and secret not in err
+    if sys.platform != "win32":
+        assert stat.S_IMODE(os.stat(secret_file).st_mode) == 0o600
+
+
+def test_robot_lifetimes(run, registry, tmp_path, monkeypatch):
+    cred = str(tmp_path / "cred.json")
+    monkeypatch.setenv("CREDENZA_MAX_ABSOLUTE_SESSION_LIFETIME_SECONDS", "604800")
+    assert run("robot", "add", "r1", ROBOT_HOST, "--deriva-cred", cred)[0] == 0
+    entry = read(registry)["clients"]["r1"]
+    # the server's ceiling, not a fixed 86400: robots renew as seldom as the server allows
+    assert entry["absolute_session_lifetime_seconds"] == entry["max_session_ttl_seconds"] == 604800
+    assert run("robot", "add", "r2", ROBOT_HOST, "--deriva-cred", cred, "--absolute-lifetime", "3600")[0] == 0
+    assert read(registry)["clients"]["r2"]["max_session_ttl_seconds"] == 3600
+    code, _, err = run("robot", "add", "r3", ROBOT_HOST, "--deriva-cred", cred, "--absolute-lifetime", "3600",
+                       "--max-session-ttl", "7200")
+    assert code == 1 and "longer than the absolute lifetime" in err
+
+
+def test_robot_add_merges_credential_file(run, registry, tmp_path):
+    cred = tmp_path / "cred.json"
+    cred.write_text(json.dumps({"other.example.org": {"cookie": "webauthn=x"},
+                                ROBOT_HOST: {"bearer-token": "t", "auth_type": "service"}}))
+    assert run("robot", "add", "robot1", ROBOT_HOST, "--deriva-cred", str(cred))[0] == 0
+    data = json.loads(cred.read_text())
+    assert data["other.example.org"] == {"cookie": "webauthn=x"}
+    assert data[ROBOT_HOST]["bearer-token"] == "t" and data[ROBOT_HOST]["client-credentials"]["client_id"] == "robot1"
+
+
+def test_robot_add_default_credential_file(run, registry, tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    assert run("robot", "add", "robot1", ROBOT_HOST)[0] == 0
+    assert robot_cc(home / ".deriva" / "credential.json")["client_id"] == "robot1"
+
+
+def test_robot_add_export(run, registry, tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    bundle_path = tmp_path / "robot1.bundle"
+    code, out, err = run("robot", "add", "robot1", ROBOT_HOST, "--export", str(bundle_path))
+    assert code == 0 and out == ""
+    bundle = json.loads(bundle_path.read_text())
+    assert bundle["version"] == 1 and bundle["hostname"] == ROBOT_HOST
+    assert bundle["token_url"] == f"https://{ROBOT_HOST}/authn/token"
+    assert verifies(bundle["client-credentials"]["client_secret"], read(registry)["clients"]["robot1"])
+    assert "install-robot" in err
+    assert not (home / ".deriva").exists()  # no local files
+    if sys.platform != "win32":
+        assert stat.S_IMODE(os.stat(bundle_path).st_mode) == 0o600
+
+
+@pytest.mark.parametrize("extra", [["--deriva-cred", "c.json"], ["--secret-out", "s"], ["--owner", "x"],
+                                   ["--check"]])
+def test_robot_add_export_exclusive(run, registry, extra):
+    code, _, err = run("robot", "add", "robot1", ROBOT_HOST, "--export", "b.json", *extra)
+    assert code == 1 and "--export writes a bundle" in err
+    assert not registry.exists()
+
+
+def test_robot_add_rolls_back_when_files_fail(run, registry, tmp_path, manage, monkeypatch):
+    run("client", "add", "existing")
+    secret_file = tmp_path / "robot.secret"
+
+    def broken(*a, **k):
+        raise OSError("disk full")
+    monkeypatch.setattr(manage, "merge_client_credentials", broken)
+    code, _, err = run("robot", "add", "robot1", ROBOT_HOST, "--deriva-cred", str(tmp_path / "c.json"),
+                       "--secret-out", str(secret_file))
+    assert code == 1 and "disk full" in err and "removed robot robot1" in err
+    assert set(read(registry)["clients"]) == {"existing"}
+    assert not secret_file.exists()
+
+
+def test_robot_add_owner_refused(run, registry, tmp_path):
+    code, _, err = run("robot", "add", "robot1", ROBOT_HOST, "--deriva-cred", str(tmp_path / "c"),
+                       "--owner", "nobody")
+    assert code == 1
+    expected = "not supported on Windows" if sys.platform == "win32" else "needs root"
+    assert expected in err
+    assert not registry.exists()
+
+
+def test_mint_owner_checks(run, token_endpoint, tmp_path):
+    code, _, err = run("token", "mint", "svc", HOST, "--secret", "s", "--owner", "nobody")
+    assert code == 1 and "--owner applies to files written with --deriva-cred or --cookiejar" in err
+    code, _, err = run("token", "mint", "svc", HOST, "--secret", "s", "--owner", "nobody",
+                       "--cookiejar", str(tmp_path / "jar"))
+    assert code == 1
+    assert ("not supported on Windows" if sys.platform == "win32" else "needs root") in err
+    assert not token_endpoint.called  # refused before getting a token
+
+
+def test_robot_add_existing_client_refused(run, registry, tmp_path):
+    run("client", "add", "robot1")
+    code, _, err = run("robot", "add", "robot1", ROBOT_HOST, "--deriva-cred", str(tmp_path / "c"))
+    assert code == 1 and "already exists" in err
+
+
+# --- robot add --check ------------------------------------------------------------------
+
+@pytest.fixture
+def fake_clock(manage, monkeypatch):
+    """time.monotonic advanced by time.sleep, so retry loops run instantly."""
+    now = [1000.0]
+    monkeypatch.setattr(manage.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(manage.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
+    return now
+
+
+def mock_robot_endpoints(requests_mock, token_responses):
+    token = requests_mock.post(f"https://{ROBOT_HOST}/authn/token", token_responses)
+    session = requests_mock.get(f"https://{ROBOT_HOST}/authn/session",
+                                json={"client": {"id": "urn:credenza:client:auth:client_secret:robot1"},
+                                      "attributes": [{"id": "curator"}]})
+    revoke = requests_mock.post(f"https://{ROBOT_HOST}/authn/revoke", status_code=200)
+    return token, session, revoke
+
+
+def test_robot_check_retries_until_reloaded(run, registry, tmp_path, requests_mock, fake_clock):
+    token, session, revoke = mock_robot_endpoints(requests_mock, [
+        {"status_code": 401, "json": {"error": "unauthorized", "message": "unauthorized_client"}},
+        {"status_code": 200, "json": {"access_token": "robot-tok", "expires_in": 86400}},
+    ])
+    cred = tmp_path / "cred.json"
+    code, out, err = run("robot", "add", "robot1", ROBOT_HOST, "--deriva-cred", str(cred), "--check")
+    assert code == 0, err
+    assert token.call_count == 2
+    assert json.loads(out)["client"]["id"].endswith(":robot1")
+    assert session.last_request.headers["Authorization"] == "Bearer robot-tok"
+    assert parse_qs(session.last_request.query) == {"resource": [RESOURCE]}
+    # minted with the secret read back from the credential file, and the token revoked
+    secret = robot_cc(cred)["client_secret"]
+    assert token.last_request.headers["Authorization"] == "Basic " + base64.b64encode(
+        f"robot1:{secret}".encode()).decode()
+    assert parse_qs(revoke.last_request.text) == {"token": ["robot-tok"]}
+    assert secret not in out + err
+
+
+def test_robot_check_times_out(run, registry, tmp_path, requests_mock, fake_clock):
+    token, _, _ = mock_robot_endpoints(requests_mock, [{"status_code": 401, "json": {"error": "unauthorized"}}])
+    code, _, err = run("robot", "add", "robot1", ROBOT_HOST, "--deriva-cred", str(tmp_path / "c.json"),
+                       "--check", "--check-timeout", "3")
+    assert code == 1 and "robot check failed" in err and "restart it" in err
+    assert 2 <= token.call_count <= 5
+    assert "robot1" in read(registry)["clients"]  # the robot itself is set up
+
+
+def test_robot_check_fails_fast_when_server_does_not_reload(run, registry, tmp_path, monkeypatch, requests_mock):
+    monkeypatch.setenv("CREDENZA_CLIENT_REGISTRY_FILE", str(registry))  # the registry written is the server's
+    token, _, _ = mock_robot_endpoints(requests_mock, [{"status_code": 401, "json": {}}])
+    code, _, err = run("robot", "add", "robot1", ROBOT_HOST, "--deriva-cred", str(tmp_path / "c.json"), "--check")
+    assert code == 1 and "cannot be checked yet" in err and "restart it" in err
+    assert token.call_count == 0
+    assert "robot1" in read(registry)["clients"]
+
+
+def test_robot_check_does_not_retry_other_errors(run, registry, tmp_path, requests_mock, fake_clock):
+    token, _, _ = mock_robot_endpoints(requests_mock, [{"status_code": 403, "json": {"error": "access_denied"}}])
+    code, _, err = run("robot", "add", "robot1", ROBOT_HOST, "--deriva-cred", str(tmp_path / "c.json"), "--check")
+    assert code == 1 and "HTTP 403" in err and token.call_count == 1
+
+
+# --- client rotate-secret with targets ------------------------------------------------------
+
+def test_rotate_secret_into_credential_file(run, registry, tmp_path):
+    cred = tmp_path / "cred.json"
+    run("robot", "add", "robot1", ROBOT_HOST, "--deriva-cred", str(cred))
+    old = robot_cc(cred)["client_secret"]
+    code, out, err = run("client", "rotate-secret", "robot1", "--deriva-cred", str(cred))
+    assert code == 0 and out == ""  # not printed
+    new = robot_cc(cred)["client_secret"]
+    assert new != old and verifies(new, read(registry)["clients"]["robot1"]) and new not in err
+
+
+def test_rotate_secret_refuses_to_leave_a_secret_file_stale(run, registry, tmp_path):
+    """An entry that reads its secret from a file must have that file updated too;
+    otherwise the robot breaks at its next renewal. Refused before anything changes."""
+    cred = tmp_path / "cred.json"
+    secret_file = tmp_path / "robot1.secret"
+    run("robot", "add", "robot1", ROBOT_HOST, "--deriva-cred", str(cred), "--secret-out", str(secret_file))
+    before = registry.read_text(encoding="utf-8")
+    code, _, err = run("client", "rotate-secret", "robot1", "--deriva-cred", str(cred))
+    assert code == 1 and "read the secret from" in err and "add --secret-out" in err
+    assert registry.read_text(encoding="utf-8") == before
+
+    code, out, _ = run("client", "rotate-secret", "robot1", "--deriva-cred", str(cred),
+                       "--secret-out", str(secret_file))
+    assert code == 0 and out == ""
+    assert verifies(secret_file.read_text().strip(), read(registry)["clients"]["robot1"])
+    assert "client_secret" not in robot_cc(cred)  # still file-based
+
+
+def test_rotate_secret_missing_entry_changes_nothing(run, registry, tmp_path):
+    run("client", "add", "svc")
+    before = registry.read_text(encoding="utf-8")
+    cred = tmp_path / "cred.json"
+    cred.write_text("{}")
+    code, _, err = run("client", "rotate-secret", "svc", "--deriva-cred", str(cred))
+    assert code == 1 and "no client-credentials entry for svc" in err
+    assert registry.read_text(encoding="utf-8") == before
+
+
+def test_rotate_secret_secret_out_and_export(run, registry, tmp_path):
+    run("robot", "add", "robot1", ROBOT_HOST, "--deriva-cred", str(tmp_path / "cred.json"))
+    secret_file = tmp_path / "robot1.secret"
+    bundle = tmp_path / "robot1.bundle"
+    code, out, _ = run("client", "rotate-secret", "robot1", "--secret-out", str(secret_file),
+                       "--export", str(bundle), "--hostname", ROBOT_HOST)
+    assert code == 0 and out == ""
+    secret = secret_file.read_text().strip()
+    assert verifies(secret, read(registry)["clients"]["robot1"])
+    assert json.loads(bundle.read_text())["client-credentials"]["client_secret"] == secret
+
+
+@pytest.mark.parametrize("argv, message", [
+    (["--export", "b.json"], "--export needs --hostname"),
+    (["--hostname", ROBOT_HOST], "apply to --export"),
+    (["--owner", "x"], "--owner applies to files"),
+])
+def test_rotate_secret_target_option_refusals(run, registry, argv, message):
+    run("client", "add", "svc")
+    before = registry.read_text(encoding="utf-8")
+    code, _, err = run("client", "rotate-secret", "svc", *argv)
+    assert code == 1 and message in err
+    assert registry.read_text(encoding="utf-8") == before
