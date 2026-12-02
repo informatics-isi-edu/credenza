@@ -16,9 +16,7 @@
 import os
 import json
 import logging
-from pathlib import Path
 from threading import Thread
-from dotenv import dotenv_values
 from flask import Flask, jsonify, request, g
 from requests import RequestException, ConnectionError, Timeout
 from werkzeug.utils import import_string
@@ -48,6 +46,7 @@ from .telemetry.audit.logger import init_audit_logger
 from .telemetry.audit.attributes import build_realm_attribute_selectors
 from .telemetry.metrics.prometheus import metrics_blueprint
 from .refresh.refresh_worker import run_refresh_worker
+from .env_config import read_env_config, cookie_name
 
 logger = logging.getLogger("credenza")
 
@@ -58,67 +57,10 @@ def load_config(app):
     fall back to sane defaults for any keys still unset.
     Hostname for URLs is taken from CONTAINER_HOSTNAME or system hostname.
     """
-    # defaults for unconfigured variables
-    env_config = {
-        "CREDENZA_DEFAULT_REALM": "default",
-        "CREDENZA_ENABLE_PKCE": "true",
-        "CREDENZA_LOOPBACK_REDIRECT_ANY_PORT": "true",
-        "CREDENZA_ENABLE_LEGACY_API": "false",
-        "CREDENZA_ENABLE_REFRESH_WORKER": "true",
-        "CREDENZA_ENCRYPT_SESSION_DATA": "false",
-        "CREDENZA_STORAGE_BACKEND": "memory",
-        "CREDENZA_AUDIT_USE_SYSLOG": "true",
-        "CREDENZA_AUDIT_INCLUDE_PII": "true",
-        "CREDENZA_APP_USE_SYSLOG": "true",
-        "CREDENZA_LEGACY_DEFAULT_RESOURCE": "urn:deriva:rest:service:all",
-        "CREDENZA_DERIVED_SESSION_MAX_TTL": "1800",
-        "CREDENZA_MAX_ABSOLUTE_SESSION_LIFETIME_SECONDS": "86400",
-        "CREDENZA_LEGACY_DEVICE_REFRESH_ON_USE": "false",
-        "CREDENZA_LONG_ABSOLUTE_LIFETIME_AUDIT_THRESHOLD_SECONDS": "1209600",
-    }
-
-    # Load .env from one of these locations, if it exists
-    dotenv_locations = [
-        Path("/etc/credenza/credenza.env"),
-        Path.home() / "credenza.env",
-        Path("./config/credenza.env"),
-        Path("./credenza.env")
-    ]
-    for fn in dotenv_locations:
-        if fn.is_file():
-            fp = str(fn)
-            env_config.update(dotenv_values(dotenv_path=fp))
-            logger.info(f"Loaded dotenv configuration file from: {fp}")
-            break
-
-    # os.environ overrides .env file
-    env_config.update(os.environ.items())
-
-    # Determine base host
-    host = env_config.get("CONTAINER_HOSTNAME", env_config.get("HOSTNAME"))
-
-    # deferred defaults that depend on configured host
-    env_config.setdefault("CREDENZA_BASE_URL", f"https://{host}/authn")
-    env_config.setdefault("CREDENZA_POST_LOGOUT_REDIRECT_URL", f"https://{host}/")
-
-    _ENV_PREFIX = "CREDENZA_"
-    def decode_json(v):
-        if isinstance(v, str):
-            try:
-                return json.loads(v)
-            except json.JSONDecodeError:
-                return v
-        return v
-    app.config.update({
-        # strip _ENV_PREFIX when copying
-        k[len(_ENV_PREFIX):]: decode_json(v)
-        for k, v in env_config.items()
-        if k.startswith(_ENV_PREFIX)
-    })
-
-    legacy_mode = app.config.get("ENABLE_LEGACY_API", False)
-    if not app.config.get("COOKIE_NAME"):
-        app.config["COOKIE_NAME"] = "credenza" if not legacy_mode else "webauthn"
+    # defaults, then the first credenza.env found, then os.environ (see env_config.py,
+    # which credenza-manage shares so it sees the same settings)
+    app.config.update(read_env_config())
+    app.config["COOKIE_NAME"] = cookie_name(app.config)
 
     # Load JSON realm config
     oidc_config_path = app.config.get("OIDC_IDP_PROFILES_FILE", "config/oidc_idp_profiles.json")
