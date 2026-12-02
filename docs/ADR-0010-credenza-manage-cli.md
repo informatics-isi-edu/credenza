@@ -4,7 +4,7 @@
 
 **Accepted**
 Decision Date: 2026-09-01
-Accepted: 2026-12-02 (implemented; Section 3.9 planned)
+Accepted: 2026-12-02 (implemented)
 
 ### Review History
 
@@ -13,6 +13,7 @@ Accepted: 2026-12-02 (implemented; Section 3.9 planned)
 | 2026-09-01 | Proposed | Initial draft                                                                                                               |
 | 2026-12-01 | Proposed | Revised after review: durable robot daemons (Section 3.7), audit/revocation without an admin endpoint (Section 3.8), bearer-token default, deriva-py changes (Section 6.3), refresh tokens rejected (Section 4.6), `add-robot` one-step robot setup with secret inline in the deriva-py credential file by default and the server's default absolute lifetime (Sections 3.4, 3.7), bdbag keychain left to `service-login` with its 24 h limit noted (Section 6.3), planned server-host session listing/revocation without an admin endpoint (Section 3.9), `addrobot` reframed as the robot-daemon tool rather than a testing tool, `add-robot` idle TTL defaults to the absolute lifetime so robot sessions last 24 h regardless of activity (Sections 2.1, 3.7) |
 | 2026-12-02 | Accepted | Implemented; revised to describe the design as built: grouped commands, full registry editor, robot configuration in its own client-credentials file, the server changes in Section 5.3, and the verification run in Section 6.1 |
+| 2026-12-02 | Accepted | Server-host session commands implemented (Section 3.9), selecting by client, identity or session id; local deletion only |
 
 ---
 
@@ -165,7 +166,7 @@ install step) puts it on `PATH`.
 noun, `credenza-manage <group> <action>` (`client`, `robot`, `token`, `secret`; Section
 3.4), through nested `add_subparsers()` -- the pattern deriva-py's own
 `credenza_auth_utils.py`/`CredenzaAuthUtilCLI` uses. Grouping keeps the many client
-operations together and leaves room for the planned `session` group (Section 3.9).
+operations together, apart from the `session` commands (Section 3.9).
 
 Output follows one rule: stdout carries only a command's result (a printed secret,
 a token, a listing, the session JSON from a robot check), so it can be captured;
@@ -675,7 +676,7 @@ The alternatives of one very long-lived token and of refresh tokens for
 ### 3.8 Audit and Revocation Without an Admin Endpoint
 
 This ADR adds no admin endpoint to Credenza. Audit and revocation therefore work at the
-registry level, plus the planned server-host session commands (Section 3.9):
+registry level, plus the server-host session commands (Section 3.9):
 
 - **Audit.** `client list` and `client show` read the registry. They show which
   clients exist, whether each is enabled, its claims and lifetimes, and -- for entries
@@ -690,55 +691,102 @@ registry level, plus the planned server-host session commands (Section 3.9):
 - **Tokens already issued** stay valid until they reach their idle TTL or absolute
   lifetime. The bound is the client's absolute lifetime, 24 hours at the server
   default. A token's own holder can end it at any time through `/authn/revoke`. Ending
-  them sooner from the operator side is the planned `session revoke` (Section 3.9).
+  them sooner from the operator side is `session revoke` (Section 3.9).
 - **Last use** is not recorded in the registry. Each issuance is in the audit log as
   a `token_issued` event carrying the `client_id`, and sliding use shows up as
   `session_updated` events for the same `session_id`. `credenza-manage` does not read
-  the audit log. The planned `session list` command (Section 3.9) shows the age and
+  the audit log. The `session list` command (Section 3.9) shows the age and
   last activity of a client's live sessions; for anything older, the audit log is the
   record.
 
-### 3.9 Planned: Session Listing and Revocation from the Server Host
-
-**Status: planned, intended for implementation, not part of the initial delivery.**
-Sections 3.1-3.8 stand on their own; this section is a follow-on phase.
+### 3.9 Session Listing and Revocation from the Server Host
 
 Operator-side revocation of live sessions needs no admin endpoint. An operator logged
 into the Credenza host, able to read its configuration, already has full access to
 the session store; a CLI command that uses that access adds convenience, not
-privilege. Three commands:
+privilege. The commands select sessions in one of three ways:
 
-- `credenza-manage session list <client_id>` lists the client's live sessions:
-  session id, `created_at` (age), `updated_at` (last activity), `expires_at` and
-  absolute expiry. This answers "how old is this robot's session, and when did it last
-  do anything".
-- `credenza-manage session revoke <client_id>` ends them.
+- `--client <client_id>`: the sessions issued to a registered client, of any type --
+  a robot's `client_credentials` sessions, device logins through a public client,
+  sessions an intermediary derived by token exchange.
+- `--identity <identity>`: one subject's sessions of every type -- a person's browser
+  logins, device logins and the sessions derived from them. The identity is the one the
+  audit log records and resource servers see, `<iss>/<sub>` (a bare `sub` for a
+  service), worked out with the realm's claim map from the server's IdP profiles, as
+  the server works it out. This is the operator's kill switch for a person: a
+  compromised account, or a change to their authorization (a role removed, an access
+  request no longer approved) that open sessions would otherwise keep until they end.
+- `--session <session_id> ...`: exactly the sessions named, e.g. from the audit log.
+
+and act on them:
+
+- `credenza-manage session list` lists the selected live sessions, oldest first:
+  session id, type, identity, the client it was issued to, `created_at` (and age),
+  `updated_at` (as time since last activity), idle expiry and absolute expiry. This
+  answers "how old is this robot's session, and when did it last do anything", and
+  shows what a revoke would end.
+- `credenza-manage session revoke` ends them.
 - `credenza-manage client disable <client_id> --revoke-sessions` does both halves of
   revoking a robot in one step. `session revoke` alone does not stop a robot: its
-  next renewal (Section 3.7) mints a fresh token. It must follow `client disable` or a
-  secret rotation.
+  next renewal, or its 401 backstop (Section 3.7), mints a fresh token. It must follow
+  `client disable` or a secret rotation. Likewise, ending a person's sessions does not
+  stop them signing in again; keeping them out is the IdP's or the authorization
+  data's job.
+
+Only Credenza's session ends. When the server ends a browser or device session (a
+logout, `/revoke`) it also revokes the upstream IdP tokens the session held, which
+needs the realm's OIDC client inside the server. The CLI deletes the local session
+only: those upstream tokens (a Globus refresh token, say; RAS profiles skip upstream
+revocation anyway) stay valid at the IdP until they expire, though nothing in Credenza
+refers to them any more. The command says so, and each audit event records
+`upstream_tokens_revoked: false`.
 
 How they work:
 
 1. Load the server's configuration through `env_config.read_env_config()` (Section
-   3.1) -- storage backend, store credentials, and the session encryption key if
-   sessions are encrypted (`SessionStore` takes a `crypto_codec`).
-2. Build a `SessionStore` from Credenza's own code, so sessions are read and deleted
-   exactly as the server does it.
-3. Walk `list_session_ids()`, read each session, and select SERVICE sessions issued to
-   the client (`ISSUED_TO_CLIENT`, Section 5.3; `auth_context.client_id` for sessions
-   that predate it).
-4. For `session revoke`, delete each with `delete_session()`, which also removes both
-   key mappings, and emit an audit event per deleted session. A concurrent `PUT
-   /session` cannot bring a deleted session back: `update_session()` finds the key
-   mapping gone and answers 404 (`session_store.py`).
+   3.1) and build the `SessionStore` with the same code the server uses
+   (`credenza/api/session/storage/factory.py`: backend, store credentials, and the
+   session encryption key when sessions are encrypted), so sessions are read and
+   deleted exactly as the server does it.
+2. Walk `list_session_ids()` (or read the sessions named), read each session, and keep
+   those the selector matches and that are within their absolute lifetime. A session's
+   client is `SessionData.issued_to_client()` (`ISSUED_TO_CLIENT`, Section 5.3, or
+   `auth_context.client_id` for sessions that predate it); its identity is
+   `audit_identity()` with the realm's claim map.
+3. For `session revoke`, delete each with `delete_session()`, which also removes both
+   key mappings, and emit a `session_revoked_by_operator` audit event per session,
+   naming the session's type, client and identity, the selector, and the account that
+   ran the command. A `PUT /session` or a device-session refresh already under way when
+   a session is deleted can write it back (`update_session()` checks the key mapping,
+   then writes), so the command reads each revoked session again and deletes any that
+   came back.
+4. `client disable --revoke-sessions` disables the client, waits until the server has
+   reloaded the registry (the reload interval plus a margin, as `--wait` does), and
+   only then revokes, so the client cannot mint a replacement in between. When the tool
+   cannot know when the server sees the disable -- the registry is not the one the
+   server configuration names, or the server does not reload it -- the command is
+   refused before anything changes, and the operator disables, waits or restarts, and
+   runs `session revoke`.
+
+Sessions are read with `SessionStore.read_session_data()`, which never deletes. The
+server's own read deletes a record it cannot decrypt or parse, since it can never use
+it; with a configuration that is not the server's (a wrong encryption key), that would
+make the CLI delete every session it looked at. A record the CLI cannot read is
+skipped and counted; when none can be read, the configuration is taken to be wrong and
+nothing is changed.
+
+Audit events go where the server sends them: the CLI sets up the server's audit logger
+from the same configuration, so with `AUDIT_USE_SYSLOG` on a host with syslog they
+join the server's audit log (LOCAL1, `credenza-audit`), and otherwise they are written
+to the CLI's stderr.
 
 Limits:
 
 - **Shared backends only.** Redis/Valkey, PostgreSQL and SQLite are reachable from a
-  second process. The Memory backend lives inside the server process; there, only a
-  restart ends sessions, and it ends all of them. Memory is a dev/CI backend, so this
-  is acceptable.
+  second process. The Memory backend lives inside the server process and is refused;
+  there, only a restart ends sessions, and it ends all of them. Memory is a dev/CI
+  backend, so this is acceptable. A SQLite database file that does not exist where the
+  command runs is refused rather than created.
 - **Up to 60 s to take effect.** `ClientSessionCachedProxy` caches a session for 60 s,
   so ermrest and hatrac may honor a deleted session that long.
 - **A full scan.** Every session is read to find the client's; on PostgreSQL that is
@@ -749,8 +797,6 @@ Limits:
   Credenza host -- the privilege level revocation should require. Unlike the rest of
   `credenza-manage`, they touch the session store, not only the registry file
   (Section 5.3).
-- Where the audit events from a separate process land (the server's audit log or the
-  CLI's own output) is to be settled during implementation.
 
 ---
 
@@ -818,7 +864,7 @@ sessions, usable remotely.
 
 **Not pursued.** It is new network-reachable surface with its own authorization design
 (who is an admin, how that is proven, how it is audited), and the need it serves is
-met without it: the planned `session list`/`session revoke` commands (Section 3.9) reach
+met without it: the `session list`/`session revoke` commands (Section 3.9) reach
 the store directly from the Credenza host, under privileges an operator there already
 has. An endpoint would add only remote access, and would need its own ADR.
 
@@ -946,7 +992,7 @@ inside the running server:
 - **`credenza/env_config.py`** holds the configuration loading the server and the CLI
   share (Section 3.1), with no change to what the server reads.
 
-The planned `session` commands (Section 3.9) are the exception within
+The `session` commands (Section 3.9) are the exception within
 `credenza-manage`: they read the server's configuration and open its session store
 directly, so they need the server's store credentials and encryption key. They still
 add no network surface -- they work only for someone already able to read the server's
@@ -967,17 +1013,19 @@ Credenza:
   (Section 3.5); the 8 direct `CLIENT_REGISTRY` reads in `credenza/rest/` use it.
 - `credenza/rest/token.py`, `credenza/rest/introspect.py`,
   `credenza/api/session/storage/session_store.py` -- the server changes in Section 5.3.
+- `credenza/api/session/storage/factory.py` -- the session store setup, moved out of
+  `create_app()` and shared with the session commands (Section 3.9); `session_store.py`
+  gains `read_session_data()`, a read that never deletes, and
+  `SessionData.issued_to_client()`, which `/revoke` uses too.
 - `docs/configuration.md` -- `CLIENT_REGISTRY_RELOAD_INTERVAL` (default `0`), the
   absolute-lifetime ceiling and its audit threshold.
 - `docs/credenza-manage.md` -- the operator guide: every command and option, the CI
-  recipe, robot setup and rotation.
+  recipe, robot setup and rotation, and ending a client's sessions.
 
 New dependencies: none (`bcrypt` and `requests` are already core dependencies). The
 CLI's locks use `fcntl`, POSIX only, rather than adding portalocker.
 
-deriva-py changes are listed in Section 6.3. Section 3.9 is a later phase, in the same
-`credenza/manage.py`, with no further server change; its verification and tests are
-listed below, marked as planned.
+deriva-py changes are listed in Section 6.3.
 
 ### 6.1 End-to-End Verification
 
@@ -1024,11 +1072,15 @@ SQLite backend, `CLIENT_REGISTRY_RELOAD_INTERVAL=1`), with every step passing:
     next renewal; after `client disable`, each renewal failed and was logged as an
     error while the current token kept working, requests failed once it expired, and
     after `client enable` the next request minted a token and recovered.
-11. (Planned, Section 3.9; SQLite backend.) Mint two tokens for `robot-test`;
-    `credenza-manage session list robot-test` lists both with their ages.
-    `credenza-manage client disable robot-test --revoke-sessions` -- confirm both
-    tokens now fail `GET /session` and `session list` shows none. Against the Memory
-    backend, confirm the commands refuse with a clear message.
+11. Session commands (SQLite backend): three tokens minted for a robot are listed by
+    `credenza-manage session list --client` (and by `--identity`, its bare `sub`) with
+    their type, identity and ages. `session revoke --session` with the oldest one's id
+    ends that token alone (404; the others still 200). `credenza-manage client disable
+    --revoke-sessions` waits out the reload, revokes the other two (one audit event
+    each), and both tokens then fail `GET /session` (404); minting fails, and `session
+    list` shows none. Against the Memory backend the commands refuse with a clear
+    message. (Person sessions need a real IdP login; `--identity` across browser, device
+    and derived sessions is covered by the unit tests.)
 
 ### 6.2 Unit Test Coverage
 
@@ -1043,8 +1095,16 @@ mint` against the real token endpoint, the login protection, and the robot side
 secret file and the `--export` bundle, never printing the secret, rollback when a
 write fails, `--check`). Two tests rebuild registries written by hand (the shipped
 sample and a deployed one) field by field through the CLI. The server changes in
-Section 5.3 have their own tests. When Section 3.9 is implemented: session selection
-by client, deletion through `delete_session()`, and refusal on the Memory backend.
+Section 5.3 have their own tests. The session commands are tested against a real
+SQLite store: selection by client (any type, including sessions that record their
+client only in `auth_context`), by identity (a person's browser, device and derived
+sessions, with the realm's claim map from the IdP profiles) and by session id;
+revocation and its audit events, the upstream-token notice for login sessions, a
+session written back during a revoke, an encrypted store, a wrong encryption key
+(refused, nothing deleted), an unreadable record (skipped), the Memory backend and a
+missing SQLite file (refused), and `client disable --revoke-sessions` (revoked after
+the reload wait; refused before any change when the tool cannot know the server sees
+the disable).
 
 ### 6.3 deriva-py Changes
 

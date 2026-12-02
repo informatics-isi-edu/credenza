@@ -166,14 +166,7 @@ def revoke_token():
     # session records the client it was issued to; one that records none (a browser
     # login, or a session created before this was recorded) may be revoked by any
     # registered client presenting it.
-    system_md = session.session_metadata.system
-    issued_to = system_md.get(ISSUED_TO_CLIENT)
-    if not issued_to:
-        # client_credentials sessions created before ISSUED_TO_CLIENT was recorded name
-        # their client in the adapter's auth_context (both built-in adapters set it)
-        auth_context = system_md.get("auth_context")
-        if isinstance(auth_context, dict):
-            issued_to = auth_context.get("client_id")
+    issued_to = session.issued_to_client()
     if issued_to and issued_to != client_id:
         audit_event("revoke_token_client_mismatch",
                     request_id=get_request_id(), session_id=sid, client_id=client_id,

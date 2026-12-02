@@ -190,6 +190,17 @@ trigger the reload, not who changed the file.
 Each process reloads independently, so a deployment with several Credenza processes writes one event
 per process.
 
+## Sessions ended by an operator
+
+`credenza-manage session revoke` and `client disable --revoke-sessions` end live sessions from the
+Credenza host, outside any request, so the event carries no `client_ip` or `user_agent`. The CLI sets
+up the audit logger from the server's configuration, so the event goes where the server's events go
+(syslog with `CREDENZA_AUDIT_USE_SYSLOG` on a host that has it, else the CLI's stderr).
+
+| Event                         | Written when                                         | Fields                                                                      |
+|-------------------------------|------------------------------------------------------|-----------------------------------------------------------------------------|
+| `session_revoked_by_operator` | An operator's command deleted one of the sessions. | `session_id`, `session_type`, `client_id` (the client it was issued to, if any), `realm`, `iss`, `sub`, `identity`, `selected_by` (`client`, `identity` or `session`), `upstream_tokens_revoked` (always false: only Credenza's session ends), `operator` (the local account that ran it), `tool` (`credenza-manage`) |
+
 ## What Credenza can and cannot see
 
 Credenza is a relying party: users authenticate at the IdP. A failed password, MFA failure or

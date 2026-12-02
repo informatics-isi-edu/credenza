@@ -124,6 +124,18 @@ class SessionData:
     def can_refresh_upstream(self) -> bool:
         return self.session_type == SessionType.DEVICE
 
+    def issued_to_client(self) -> Optional[str]:
+        """The registered client this session was issued to, or None (a browser login).
+        client_credentials sessions created before ISSUED_TO_CLIENT was recorded name their
+        client in the adapter's auth_context, which both built-in adapters set."""
+        system_md = self.session_metadata.system
+        issued_to = system_md.get(ISSUED_TO_CLIENT)
+        if not issued_to:
+            auth_context = system_md.get("auth_context")
+            if isinstance(auth_context, dict):
+                issued_to = auth_context.get("client_id")
+        return issued_to or None
+
 
 class SessionStore:
     def __init__(self, backend: Optional[StorageBackend] = None, ttl=2100, crypto_codec=None):
@@ -270,14 +282,23 @@ class SessionStore:
 
         return input_str
 
-    def get_session_data(self, session_id) -> Optional[SessionData]:
+    def read_session_data(self, session_id) -> Optional[SessionData]:
+        """The stored session, or None if there is none. Raises ValueError (or a JSON or
+        decode error) for a record that cannot be decrypted or parsed, and never deletes it:
+        for callers, such as credenza-manage, whose configuration may not match the
+        server's (a wrong encryption key would make every record look corrupt)."""
         backend_value = self.backend.get(self._key(session_id))
         if not backend_value:
             return None
+        input_str = self._decode_backend_value(backend_value)
+        return SessionData.from_dict(json.loads(input_str))
+
+    def get_session_data(self, session_id) -> Optional[SessionData]:
+        """The stored session, or None. A record that cannot be decrypted or parsed is
+        deleted, since the server can never use it."""
         try:
-            input_str = self._decode_backend_value(backend_value)
-            return SessionData.from_dict(json.loads(input_str))
-        except (ValueError, json.JSONDecodeError, UnicodeDecodeError) as e:
+            return self.read_session_data(session_id)
+        except (ValueError, TypeError, json.JSONDecodeError, UnicodeDecodeError) as e:
             self.backend.delete(self._key(session_id))
             logger.debug("Deleted corrupted/unparseable session %s: %s", session_id, e)
             return None

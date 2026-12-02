@@ -293,7 +293,8 @@ What a robot does when it cannot get a token, as its log shows it (logger
   Credenza. The first success restores it, with no restart.
 
 Disabling a robot's client therefore stops it within its token's lifetime (at most a
-day at the server default), with ERROR lines from the first failed renewal on.
+day at the server default), with ERROR lines from the first failed renewal on;
+`client disable --revoke-sessions` stops it at once (see Ending Sessions).
 
 The robot's tokens are never copied into the bdbag keychain, which bag tools read: a
 copy would be revoked at the robot's next renewal. A robot that fetches bags gets a
@@ -400,8 +401,64 @@ credenza-manage client delete ingest-svc
 
 Rotating, disabling and deleting stop the client from getting new tokens once the
 server sees the change. Tokens already issued stay valid until they reach their idle
-TTL or absolute lifetime. `client disable` keeps the entry, claims and secret hash for
-re-enabling.
+TTL or absolute lifetime, unless you end them (next section). `client disable` keeps the
+entry, claims and secret hash for re-enabling.
+
+### Ending Sessions
+
+On the Credenza host, with the server's configuration, the tool can list and end live
+sessions, reading the server's session store directly. Each command takes one selector:
+
+- `--client ID`: the sessions issued to a registered client, of any type: a robot's or
+  service's `client_credentials` sessions, device logins through a public client such
+  as `deriva-py`, sessions an intermediary derived by token exchange.
+- `--identity IDENTITY`: one person's (or service's) sessions of every type: browser
+  logins, device logins, and sessions derived from them. The identity is the one the
+  audit log records and resource servers see, `<iss>/<sub>` (a service's is its bare
+  `sub`, e.g. `urn:credenza:client:auth:client_secret:curation-bot`), worked out with the
+  realm's claim map from the server's IdP profiles.
+- `--session ID ...`: exactly the sessions named, e.g. from the audit log.
+
+```sh
+credenza-manage session list --client curation-bot                # type, identity, age, last activity, expiry
+credenza-manage session list --identity https://sts.nih.gov/abc123
+sudo credenza-manage session revoke --identity https://sts.nih.gov/abc123
+sudo credenza-manage session revoke --session 3c774e40-d188-4c7d-8322-cd51933c31cc
+sudo credenza-manage client disable curation-bot --revoke-sessions
+```
+
+- `session list` shows the live sessions, oldest first: type, identity, the client each
+  was issued to, when it was created, how long ago it was last used, and when it
+  expires idle and absolutely. Use it to see what a revoke would end.
+- `session revoke` ends them, as the server would. Each is audited as a
+  `session_revoked_by_operator` event (with the session's type, the selector, and the
+  account that ran the command) where the server's audit events go: syslog, when
+  `CREDENZA_AUDIT_USE_SYSLOG` is on and the host has it, else stderr. Resource servers
+  cache a session for up to 60 s, so a revoked session can be honored that long.
+- Only Credenza's session ends. Upstream IdP tokens that a browser or device login held
+  (a Globus refresh token, say) are not revoked at the IdP; they stay valid there until
+  they expire, though nothing in Credenza refers to them any more. A logout or `/revoke`
+  through the server does revoke them.
+- Ending sessions does not stop new ones. A client's next token request gets a new
+  session: disable it, or rotate its secret, first. A person can sign in again: to keep
+  them out, act at the identity provider or on their authorization data. After their
+  authorization changes (a role removed, an access request no longer approved), ending
+  their sessions makes their next login pick up the change at once.
+- `client disable --revoke-sessions` does both, in the right order: it disables the
+  client, waits until the server has reloaded the registry, then ends the sessions, so
+  the client cannot mint a replacement in between. It needs to know when that is: it is
+  refused, before anything changes, when the registry is not the one the server
+  configuration names or the server does not reload it
+  (`CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL` unset or 0). Then disable the client,
+  restart the server (or wait for its reload), and run `session revoke`.
+
+The store is opened from the server's configuration (`CREDENZA_STORAGE_BACKEND` and its
+URL and credentials, `CREDENZA_ENCRYPT_SESSION_DATA` and the encryption key), so these
+commands need the access the server itself has; in practice run them as root or the
+Credenza account. The Memory backend lives inside the server process and is refused:
+only a restart ends its sessions. Records are read without ever being changed: if none
+can be read, the encryption setting or key is not the server's, and the command stops
+without touching anything.
 
 ### Registries Generated at Deploy Time
 
@@ -514,7 +571,8 @@ list; prefer the generated secret, `--secret-file`, or the prompt.
 | `client set-claim <id> <key> <json>` / `client unset-claim <id> <key>` | Set or remove one `additional_claims` key. |
 | `client rotate-secret <id> [<secret>\|random] [--secret-file PATH]` | Rotate a `client_secret` client's secret; with `--client-credentials-file`, `--secret-out` or `--export`, write it where a robot reads it. |
 | `robot add <id> <host>` | Register a robot and write its daemon's client-credentials entry (or an `--export` bundle). |
-| `client enable <id>` / `client disable <id>` | Allow or stop new tokens for a client. |
+| `client enable <id>` / `client disable <id> [--revoke-sessions]` | Allow or stop new tokens for a client; with `--revoke-sessions`, also end its live sessions once the server has seen the disable. |
+| `session list` / `session revoke` with `--client ID`, `--identity IDENTITY` or `--session ID ...` | List or end live sessions -- a client's, a person's, or those named -- from the server's session store (on the Credenza host). |
 | `client delete <id>` | Remove a client. |
 | `client list` / `client show <id>` | Inspect the registry; secrets are never shown. |
 | `secret hash` / `secret generate` | Print the hash of a secret, or a new secret and its hash, for registries generated at deploy time. |

@@ -47,8 +47,13 @@ from credenza import env_config
 from credenza.api.auth.client import DEFAULT_CLIENT_AUTH_MAX_SESSION_TTL
 from credenza.api.auth.client.adapters.adapter import list_adapters
 from credenza.api.auth.client.client_registry import load_client_registry
+from credenza.api.common.claim_mapper import build_realm_claim_maps
 from credenza.api.common.grant_type import GrantType
+from credenza.api.session.storage.factory import create_session_store
+from credenza.api.session.storage.session_store import SessionType
 from credenza.rest.helpers import parse_reload_interval
+from credenza.telemetry.audit.identity import audit_identity
+from credenza.telemetry.audit.logger import audit_event, init_audit_logger
 
 PROG = "credenza-manage"
 DEFAULT_REGISTRY = "config/client_registry.json"
@@ -1039,6 +1044,18 @@ def cmd_disable(args) -> int:
     return _set_enabled(args, False)
 
 
+def cmd_disable_and_revoke(args) -> int:
+    """client disable, and with --revoke-sessions also end the client's live sessions,
+    once the server has seen the disable (the change is waited out as --wait does)."""
+    if args.revoke_sessions:
+        check_revoke_after_disable(args)
+        args.wait = True
+    result = locked(cmd_disable)(args)
+    if result == 0 and args.revoke_sessions:
+        revoke_sessions("client", args.client_id, client=args.client_id)
+    return result
+
+
 def cmd_set_claim(args) -> int:
     path = registry_path(args)
     doc = load_document(path)
@@ -1784,6 +1801,252 @@ def rotate_secret_targets(args, secret: str, client_id: str, entry: dict) -> Non
         log.info(f"wrote a setup bundle with the new secret to {args.export}")
 
 
+# session: live sessions in the server's session store (ADR-0010 Section 3.9)
+
+AUDIT_LOGGER_NAME = "credenza.telemetry.audit.logger"
+# resource servers cache a session this long (ClientSessionCachedProxy)
+SESSION_PROXY_CACHE_SECONDS = 60
+
+
+def open_session_store():
+    """The server's session store, opened from the server's configuration exactly as the
+    server opens it (backend, credentials, encryption). Refuses the Memory backend, which
+    lives inside the server process, and a SQLite file that does not exist here."""
+    config = server_config()
+    backend = config.get("STORAGE_BACKEND", "memory")
+    if backend == "memory":
+        raise ManageError("the server's session store is the Memory backend (CREDENZA_STORAGE_BACKEND), which "
+                          "lives inside the server process: no other process can reach its sessions, and only "
+                          "a restart ends them (all of them)")
+    if backend == "sqlite":
+        # the backend's own default when no URL is set
+        db_path = str(config.get("STORAGE_BACKEND_URL") or os.path.expanduser("~/credenza-sqlite.db"))
+        if not os.path.exists(db_path):
+            raise ManageError(f"the server's SQLite session database ({db_path}, CREDENZA_STORAGE_BACKEND_URL) "
+                              f"does not exist here: run this on the Credenza host, with the server's "
+                              f"configuration and from its working directory")
+    try:
+        store = create_session_store(config)
+    except ValueError as ex:
+        raise ManageError(f"cannot open the server's session store: {ex}")
+    except Exception as ex:
+        raise ManageError(f"cannot open the server's {backend} session store: {type(ex).__name__}: {ex}")
+    log.debug(f"session store: {backend}" + (", encrypted" if store.crypto_codec else ""))
+    return store, config
+
+
+@contextlib.contextmanager
+def audit_sink(config):
+    """Send audit events where the server sends them: syslog (LOCAL1, "credenza-audit")
+    with CREDENZA_AUDIT_USE_SYSLOG on a host that has it, else stderr. The handler is
+    removed afterwards."""
+    audit_logger = logging.getLogger(AUDIT_LOGGER_NAME)
+    before = list(audit_logger.handlers)
+    init_audit_logger(use_syslog=bool(config.get("AUDIT_USE_SYSLOG", True)))
+    try:
+        yield
+    finally:
+        for handler in audit_logger.handlers[:]:
+            if handler not in before:
+                audit_logger.removeHandler(handler)
+                handler.close()
+
+
+def server_claim_maps(config) -> dict:
+    """The realms' claim maps, built from the server's IdP profiles
+    (CREDENZA_OIDC_IDP_PROFILES_FILE) as the server builds them, so a session's identity is
+    worked out as the server works it out. No profiles file, as for the server, means the
+    default claim map."""
+    path = config.get("OIDC_IDP_PROFILES_FILE", "config/oidc_idp_profiles.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            profiles = json.load(fh)
+    except FileNotFoundError:
+        log.debug(f"no IdP profiles at {path}; using the default claim map")
+        return {}
+    except (OSError, json.JSONDecodeError) as ex:
+        raise ManageError(f"cannot read the server's IdP profiles {path}: {ex}")
+    return build_realm_claim_maps(profiles)
+
+
+def type_name(session) -> str:
+    """The session's type as a plain string ("service", "user", ...): a session read back
+    from the store holds it as a string, one built in this process as a SessionType."""
+    return SessionType(session.session_type).value
+
+
+def session_identity(session, realm_maps) -> str:
+    """The session's identity, "<iss>/<sub>" (a bare sub for service sessions), as the
+    audit log records it and resource servers see it."""
+    return audit_identity(session.userinfo, session.realm, realm_maps)["identity"] or "-"
+
+
+def select_sessions(store, realm_maps, *, client=None, identity=None, session_ids=None) -> list:
+    """The live sessions an operator's selector names, as (session_id, SessionData), oldest
+    first: those issued to a client (any type: service, device, derived, ...), those of
+    one identity (every type, a person's browser, device and derived sessions alike), or
+    the sessions named by id. A session past its absolute lifetime is left out (the server
+    deletes it when it is next used).
+
+    Records are read without ever being deleted: a record this process cannot decrypt or
+    parse is skipped and counted, and when none can be read at all the configuration is
+    taken to be wrong (the encryption setting or key is not the server's) and nothing is
+    returned."""
+    now = int(time.time())
+    found, readable, unreadable = [], 0, 0
+    candidates = session_ids if session_ids else store.list_session_ids()
+    for sid in candidates:
+        try:
+            session = store.read_session_data(sid)
+        except Exception as ex:
+            unreadable += 1
+            log.debug(f"cannot read session {sid}: {type(ex).__name__}: {ex}")
+            continue
+        if session is None:
+            if session_ids:
+                log.warning(f"no live session {sid}")
+            continue  # ended between the scan and the read
+        readable += 1
+        if client is not None and session.issued_to_client() != client:
+            continue
+        if identity is not None and session_identity(session, realm_maps) != identity:
+            continue
+        if session.absolute_expires_at is not None and now >= int(session.absolute_expires_at):
+            continue
+        found.append((sid, session))
+    if unreadable and not readable:
+        raise ManageError(f"none of the {unreadable} session record(s) read can be read with this configuration: "
+                          f"CREDENZA_ENCRYPT_SESSION_DATA or the encryption key is probably not the server's; "
+                          f"nothing was changed")
+    if unreadable:
+        log.warning(f"{unreadable} session record(s) could not be read and were skipped")
+    found.sort(key=lambda item: item[1].created_at)
+    return found
+
+
+def selector(args):
+    """The selector given (--client, --identity or --session) as (kind, value, kwargs)."""
+    if getattr(args, "session", None):
+        return "session", " ".join(args.session), {"session_ids": args.session}
+    if args.identity:
+        return "identity", args.identity, {"identity": args.identity}
+    return "client", args.client, {"client": args.client}
+
+
+def describe(kind: str, value: str, count: int, done: str) -> str:
+    """A one-line summary: e.g. "3 live session(s) of client X", "revoked 2 session(s) of
+    identity Y", "1 of the sessions named is live"."""
+    if kind == "session":
+        if done == "live":
+            return f"{count} of the sessions named {'is' if count == 1 else 'are'} live"
+        return f"{done} {count} of the sessions named" if count else "none of the sessions named is live"
+    what = f"{kind} {value}"
+    if done == "live":
+        return f"{count} live session(s) of {what}"
+    return f"{done} {count} session(s) of {what}" if count else f"no live sessions of {what}"
+
+
+def utc_time(ts) -> str:
+    if ts is None:
+        return "-"
+    return datetime.datetime.fromtimestamp(int(ts), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def duration(seconds) -> str:
+    """A short duration, e.g. 45s, 12m, 3h05m, 2d04h."""
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m"
+    if seconds < 86400:
+        return f"{seconds // 3600}h{seconds % 3600 // 60:02d}m"
+    return f"{seconds // 86400}d{seconds % 86400 // 3600:02d}h"
+
+
+def cmd_session_list(args) -> int:
+    store, config = open_session_store()
+    realm_maps = server_claim_maps(config)
+    kind, value, kwargs = selector(args)
+    sessions = select_sessions(store, realm_maps, **kwargs)
+    now = int(time.time())
+    columns = ("session_id", "type", "identity", "client", "created_at", "age", "last_activity",
+               "idle_expires_at", "absolute_expires_at")
+    rows: list = [columns]
+    for sid, s in sessions:
+        rows.append((sid, type_name(s), session_identity(s, realm_maps), s.issued_to_client() or "-",
+                     utc_time(s.created_at), duration(now - s.created_at), f"{duration(now - s.updated_at)} ago",
+                     utc_time(s.expires_at), utc_time(s.absolute_expires_at)))
+    widths = [max(len(str(row[i])) for row in rows) for i in range(len(columns))]
+    for row in rows:
+        print("  ".join(str(v).ljust(widths[i]) for i, v in enumerate(row)).rstrip())
+    log.info(describe(kind, value, len(sessions), "live"))
+    return 0
+
+
+def revoke_sessions(kind: str, value: str, **kwargs) -> list:
+    """End the live sessions a selector names: delete each as the server would (its record
+    and both key mappings), audit each where the server's audit events go, and check that
+    none came back (a PUT /session or a refresh already under way can write a
+    just-deleted session back). Only the local session is ended: upstream IdP tokens a
+    browser or device session held are not revoked at the IdP. Returns the sessions."""
+    store, config = open_session_store()
+    realm_maps = server_claim_maps(config)
+    sessions = select_sessions(store, realm_maps, **kwargs)
+    operator = getpass.getuser()
+    with audit_sink(config):
+        for sid, session in sessions:
+            store.delete_session(sid)
+            audit_event("session_revoked_by_operator", session_id=sid, session_type=type_name(session),
+                        client_id=session.issued_to_client(), realm=session.realm,
+                        **audit_identity(session.userinfo, session.realm, realm_maps),
+                        selected_by=kind, upstream_tokens_revoked=False, operator=operator,
+                        tool="credenza-manage")
+    returned = [sid for sid, _ in sessions if store.read_session_data(sid) is not None]
+    for sid in returned:
+        log.warning(f"session {sid} was written back while being revoked; deleting it again")
+        store.delete_session(sid)
+    if not sessions:
+        log.info(describe(kind, value, 0, "revoked"))
+        return sessions
+    log.info(f"{describe(kind, value, len(sessions), 'revoked')}; resource servers may honor a cached session "
+             f"for up to {SESSION_PROXY_CACHE_SECONDS} s")
+    if any(s.is_primary() for _, s in sessions):
+        log.info("upstream IdP tokens those login sessions held were not revoked at the IdP; they stay valid "
+                 "there until they expire, but nothing in Credenza refers to them any more")
+    return sessions
+
+
+def cmd_session_revoke(args) -> int:
+    kind, value, kwargs = selector(args)
+    revoke_sessions(kind, value, **kwargs)
+    if kind == "client":
+        log.info("the client can still get new tokens until it is disabled or its secret rotated "
+                 "(client disable --revoke-sessions does both)")
+    elif kind == "identity":
+        log.info("the person can sign in again: to keep them out, act at the identity provider or on their "
+                 "authorization data (their next login gets their roles afresh)")
+    return 0
+
+
+def check_revoke_after_disable(args) -> None:
+    """client disable --revoke-sessions: the sessions are revoked only once the server has
+    seen the disable, or the client's next token request (a robot's 401 backstop) would
+    simply get a new one. Refused, before anything changes, when this tool cannot know
+    when that is."""
+    path = registry_path(args)
+    if not same_file(path, configured_registry_path()):
+        raise ManageError(f"--revoke-sessions needs the registry the server configuration names "
+                          f"({configured_registry_path()}), to know when the server sees the disable; run "
+                          f"client disable, then session revoke once the server has reloaded the registry")
+    interval = server_reload_interval()
+    if not interval:
+        raise ManageError("--revoke-sessions needs the server to reload the registry "
+                          "(CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL is unset or 0): run client disable, restart "
+                          "the server, then run session revoke")
+    open_session_store()  # refuse an unreachable store before disabling
+
+
 # argument parsing
 
 REGISTRY_HELP = f"client registry file (default: $CREDENZA_CLIENT_REGISTRY_FILE, else {DEFAULT_REGISTRY})"
@@ -1806,7 +2069,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=PROG,
         description="Administer Credenza: manage the clients in its client registry, get tokens for them, "
-                    "and make client secrets.",
+                    "list and end their sessions, and make client secrets.",
     )
     parser.add_argument("--registry", metavar="PATH", help=REGISTRY_HELP)
     parser.add_argument("--debug", action="store_true", help=DEBUG_HELP)
@@ -1920,6 +2183,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = action(clients, "disable", "stop a client from getting new tokens", func=cmd_disable, uses_registry=True)
     p.add_argument("client_id")
+    p.add_argument("--revoke-sessions", action="store_true",
+                   help="also end the client's live sessions, once the server has seen the disable (needs "
+                        "the server's registry, reload interval and session store; run on the Credenza host)")
+    p.set_defaults(func=cmd_disable_and_revoke)
 
     p = action(clients, "rotate-secret", "rotate a client_secret client's secret", func=cmd_secret,
                uses_registry=True)
@@ -2030,6 +2297,33 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--check-timeout", type=float, metavar="SECONDS",
                    help="how long --check retries while the server has not yet reloaded the registry (default: "
                         "the server's reload interval plus a margin; 10 s when that is unknown)")
+
+    # session: live sessions in the server's session store
+    sessions_group = group("session", "list or end live sessions -- a client's, a person's, or named ones -- in "
+                                      "the server's session store (run on the Credenza host)")
+
+    def session_selector(p, *, by_id_help):
+        which = p.add_mutually_exclusive_group(required=True)
+        which.add_argument("--client", metavar="CLIENT_ID",
+                           help="the sessions issued to this registered client, of any type")
+        which.add_argument("--identity", metavar="IDENTITY",
+                           help="one person's (or service's) sessions of every type -- browser, device and "
+                                "derived: the identity as the audit log records it, <iss>/<sub> (a bare sub for "
+                                "a service)")
+        which.add_argument("--session", metavar="SESSION_ID", nargs="+", help=by_id_help)
+
+    p = action(sessions_group, "list", "list live sessions", func=cmd_session_list, uses_registry=False,
+               description="List live sessions, oldest first, with their type, identity, client, age, last "
+                           "activity and expiry. Reads the server's session store with the server's "
+                           "configuration; the Memory backend cannot be reached.")
+    session_selector(p, by_id_help="these sessions, by session id")
+    p = action(sessions_group, "revoke", "end live sessions", func=cmd_session_revoke, uses_registry=False,
+               description="End live sessions in the server's session store, each audited where the server's "
+                           "audit events go. Only Credenza's session ends: upstream IdP tokens a login session "
+                           "held are not revoked at the IdP. Ending a client's sessions does not stop it getting "
+                           "new ones (disable it or rotate its secret first, or use client disable "
+                           "--revoke-sessions); ending a person's does not stop them signing in again.")
+    session_selector(p, by_id_help="these sessions, by session id (e.g. from the audit log)")
 
     # token: tokens for a client
     tokens = group("token", "get tokens for a client")

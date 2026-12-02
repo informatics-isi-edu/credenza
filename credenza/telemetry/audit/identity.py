@@ -23,8 +23,9 @@ logger = logging.getLogger(__name__)
 PII_CLAIMS = ("preferred_username", "full_name", "email", "email_verified")
 
 
-def _claim_map(realm):
-    realm_maps = current_app.config.get("IDP_CLAIM_MAPS") if has_app_context() else None
+def _claim_map(realm, realm_maps=None):
+    if realm_maps is None:
+        realm_maps = current_app.config.get("IDP_CLAIM_MAPS") if has_app_context() else None
     return get_claim_map_for_realm(realm or "default", realm_maps or {}) or DEFAULT_CLAIM_MAP
 
 
@@ -56,16 +57,20 @@ def _authenticated_provider(identities: dict):
     return None
 
 
-def audit_identity(userinfo, realm=None):
+def audit_identity(userinfo, realm=None, realm_maps=None):
     """Return the identifier fields that every audit record about a subject carries.
 
     `sub` is only unique within its issuer, so `iss` is always recorded with it. `identity`
     is "<iss>/<sub>", formed exactly as GET /session forms the client id, which is also the
     id resource servers see for the client. Service sessions have no
     issuer, so their identity is the bare sub. No personal information is included.
+
+    The realm's claim map comes from the running app (IDP_CLAIM_MAPS), or from realm_maps
+    when given, for a process without the app (credenza-manage builds them from the
+    server's IdP profiles).
     """
     userinfo = userinfo or {}
-    claim_map = _claim_map(realm)
+    claim_map = _claim_map(realm, realm_maps)
     iss = resolve_claim(userinfo, claim_map, "iss", userinfo.get("iss")) or None
     sub = resolve_claim(userinfo, claim_map, "sub", userinfo.get("sub")) or None
     return {"iss": iss, "sub": sub, "identity": f"{iss}/{sub}" if iss and sub else sub}

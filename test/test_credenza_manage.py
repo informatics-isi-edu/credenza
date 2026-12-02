@@ -32,6 +32,8 @@ import credenza.manage as manage_module
 import credenza.rest.token as token_mod
 from credenza.api.auth.client.client_registry import load_client_registry
 from credenza.api.common.crypto import register_default_hashers, verify_secret_candidate
+from credenza.api.session.storage.factory import create_session_store
+from credenza.api.session.storage.session_store import ISSUED_TO_CLIENT, SessionStore, SessionType
 RESOURCE = "urn:deriva:rest:service:all"
 
 
@@ -1872,3 +1874,290 @@ def test_rotate_secret_target_option_refusals(run, registry, argv, message):
     code, _, err = run("client", "rotate-secret", "svc", *argv)
     assert code == 1 and message in err
     assert registry.read_text(encoding="utf-8") == before
+
+
+# session list, session revoke, client disable --revoke-sessions (ADR-0010 Section 3.9)
+
+STORE_SETTINGS = ("CREDENZA_STORAGE_BACKEND", "CREDENZA_STORAGE_BACKEND_URL", "CREDENZA_STORAGE_BACKEND_KWARGS",
+                  "CREDENZA_ENCRYPT_SESSION_DATA", "CREDENZA_ENCRYPTION_KEY", "CREDENZA_ENCRYPTION_KEY_FILE",
+                  "CREDENZA_SESSION_TTL", "CREDENZA_AUDIT_USE_SYSLOG")
+
+
+SERVER_KEY = "0123456789abcdef"   # AES-128
+OTHER_KEY = "fedcba9876543210"
+
+
+def open_store():
+    """A session store on the configured backend, as the server would open it."""
+    return create_session_store(env_config.read_env_config())
+
+
+@pytest.fixture
+def store(registry, tmp_path, monkeypatch):
+    """The server's session store: SQLite in the test directory, unencrypted; audit
+    events go to stderr."""
+    for name in STORE_SETTINGS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("CREDENZA_STORAGE_BACKEND", "sqlite")
+    monkeypatch.setenv("CREDENZA_STORAGE_BACKEND_URL", str(tmp_path / "sessions.sqlite"))
+    monkeypatch.setenv("CREDENZA_AUDIT_USE_SYSLOG", "false")
+    monkeypatch.setenv("CREDENZA_OIDC_IDP_PROFILES_FILE", str(tmp_path / "no-profiles.json"))  # default claim maps
+    store = open_store()
+    store.list_session_ids()  # creates the database file, as a running server would have
+    return store
+
+
+@pytest.fixture
+def audited(manage, monkeypatch):
+    events = []
+    monkeypatch.setattr(manage, "audit_event", lambda event, **kw: events.append((event, kw)))
+    return events
+
+
+def client_session(store, client_id, *, legacy=False, session_type=None, lifetime=3600):
+    """A session issued to client_id, as the client_credentials grant creates it; legacy
+    records the client only in the adapter's auth_context, as sessions did before
+    ISSUED_TO_CLIENT. Returns (session_id, session_key)."""
+    metadata = {"auth_context": {"client_id": client_id}}
+    if not legacy:
+        metadata[ISSUED_TO_CLIENT] = client_id
+    sid = store.generate_session_id()
+    key, _ = store.create_session(sid, session_type or SessionType.SERVICE, access_token="upstream",
+                                  userinfo={"sub": f"urn:credenza:client:auth:client_secret:{client_id}"},
+                                  realm="default", allowed_resources=[RESOURCE], metadata=metadata,
+                                  session_ttl=1800, absolute_session_lifetime_secs=lifetime)
+    return sid, key
+
+
+LIST_COLUMNS = ["session_id", "type", "identity", "client", "created_at", "age", "last_activity",
+                "idle_expires_at", "absolute_expires_at"]
+
+
+def listed(out):
+    lines = out.splitlines()
+    assert lines[0].split() == LIST_COLUMNS
+    return {line.split()[0]: line.split() for line in lines[1:]}
+
+
+def person_session(store, session_type, *, iss="https://idp.example.org", sub="u1", client=None,
+                   realm="default", userinfo=None):
+    """A person's session (browser, device or derived); client is the client it was issued to."""
+    sid = store.generate_session_id()
+    metadata = {ISSUED_TO_CLIENT: client} if client else {}
+    key, _ = store.create_session(sid, session_type, access_token="upstream",
+                                  userinfo=userinfo or {"iss": iss, "sub": sub}, realm=realm,
+                                  allowed_resources=[RESOURCE], metadata=metadata, session_ttl=1800,
+                                  absolute_session_lifetime_secs=3600)
+    return sid, key
+
+
+def test_session_list_by_client(run, store):
+    mine = [client_session(store, "robot1")[0], client_session(store, "robot1", legacy=True)[0],
+            client_session(store, "robot1", session_type=SessionType.DEVICE)[0]]  # any type issued to it
+    others = [client_session(store, "robot2")[0],
+              person_session(store, SessionType.USER)[0],                          # a browser login: no client
+              client_session(store, "robot1", lifetime=-1)[0]]                     # past its absolute lifetime
+    code, out, err = run("session", "list", "--client", "robot1")
+    assert code == 0, err
+    rows = listed(out)
+    assert set(rows) == set(mine) and not any(sid in out for sid in others)
+    assert rows[mine[0]][1:4] == ["service", "urn:credenza:client:auth:client_secret:robot1", "robot1"]
+    assert rows[mine[2]][1] == "device"
+    assert "3 live session(s) of client robot1" in err
+
+
+def test_session_revoke_by_client(run, store, audited):
+    mine = [client_session(store, "robot1"), client_session(store, "robot1", legacy=True)]
+    others = [client_session(store, "robot2"), person_session(store, SessionType.USER)]
+    code, out, err = run("session", "revoke", "--client", "robot1")
+    assert code == 0 and out == "", err
+    for sid, key in mine:
+        assert store.read_session_data(sid) is None
+        assert store.get_session_id_for_session_key(key) is None  # the token no longer resolves
+    for sid, _ in others:
+        assert store.read_session_data(sid) is not None
+    assert [event for event, _ in audited] == ["session_revoked_by_operator"] * 2
+    assert {kw["session_id"] for _, kw in audited} == {sid for sid, _ in mine}
+    _, kw = audited[0]
+    assert kw["client_id"] == "robot1" and kw["session_type"] == "service" and kw["selected_by"] == "client"
+    assert kw["tool"] == "credenza-manage" and kw["operator"] and kw["upstream_tokens_revoked"] is False
+    assert kw["sub"] == "urn:credenza:client:auth:client_secret:robot1"
+    assert "revoked 2 session(s) of client robot1" in err and "can still get new tokens" in err
+    assert "upstream IdP tokens" not in err  # no login sessions among them
+
+
+def test_session_list_and_revoke_by_identity(run, store, audited):
+    """A person's sessions of every type: a browser login, a device login, and a session
+    derived from them by an intermediary."""
+    mine = [person_session(store, SessionType.USER),
+            person_session(store, SessionType.DEVICE, client="deriva-py"),
+            person_session(store, SessionType.DERIVED, client="mcp-server")]
+    others = [person_session(store, SessionType.USER, sub="u2"),
+              person_session(store, SessionType.USER, iss="https://other-idp.example.org"),
+              client_session(store, "robot1")]
+    code, out, err = run("session", "list", "--identity", "https://idp.example.org/u1")
+    assert code == 0, err
+    rows = listed(out)
+    assert set(rows) == {sid for sid, _ in mine}
+    assert sorted(row[1] for row in rows.values()) == ["derived", "device", "user"]
+    assert {row[3] for row in rows.values()} == {"-", "deriva-py", "mcp-server"}
+
+    code, _, err = run("session", "revoke", "--identity", "https://idp.example.org/u1")
+    assert code == 0, err
+    assert all(store.read_session_data(sid) is None for sid, _ in mine)
+    assert all(store.read_session_data(sid) is not None for sid, _ in others)
+    assert {kw["identity"] for _, kw in audited} == {"https://idp.example.org/u1"}
+    assert {kw["selected_by"] for _, kw in audited} == {"identity"}
+    assert "upstream IdP tokens those login sessions held were not revoked" in err
+    assert "can sign in again" in err
+
+
+def test_identity_follows_the_realms_claim_map(run, store, tmp_path, monkeypatch):
+    """A realm whose profile maps sub from another claim (used when the userinfo has no
+    canonical sub): the identity is worked out from the server's IdP profiles, as the
+    server works it out."""
+    profiles = tmp_path / "oidc_idp_profiles.json"
+    profiles.write_text(json.dumps({"custom": {"claim_map_overrides": {"sub": ["uid"]}}}))
+    sid, _ = person_session(store, SessionType.USER, realm="custom",
+                            userinfo={"iss": "https://idp.example.org", "uid": "alice"})
+    code, out, _ = run("session", "list", "--identity", "https://idp.example.org/alice")
+    assert code == 0 and listed(out) == {}  # without the server's profiles, no sub is found
+    monkeypatch.setenv("CREDENZA_OIDC_IDP_PROFILES_FILE", str(profiles))
+    code, out, _ = run("session", "list", "--identity", "https://idp.example.org/alice")
+    assert code == 0 and set(listed(out)) == {sid}
+
+
+def test_session_revoke_by_id(run, store, audited):
+    first, _ = person_session(store, SessionType.USER)
+    second, _ = client_session(store, "robot1")
+    kept, _ = client_session(store, "robot1")
+    code, _, err = run("session", "revoke", "--session", first, second, "no-such-session")
+    assert code == 0, err
+    assert store.read_session_data(first) is None and store.read_session_data(second) is None
+    assert store.read_session_data(kept) is not None
+    assert {kw["session_id"] for _, kw in audited} == {first, second}
+    assert {kw["selected_by"] for _, kw in audited} == {"session"}
+    assert "no live session no-such-session" in err and "revoked 2 of the sessions named" in err
+
+
+@pytest.mark.parametrize("action", ["list", "revoke"])
+def test_session_commands_need_one_selector(run, store, action):
+    with pytest.raises(SystemExit):
+        run("session", action)
+    with pytest.raises(SystemExit):
+        run("session", action, "--client", "robot1", "--identity", "x")
+
+
+def test_session_revoke_with_none(run, store, audited):
+    code, _, err = run("session", "revoke", "--client", "robot1")
+    assert code == 0 and "no live sessions of client robot1" in err and audited == []
+
+
+def test_session_revoke_deletes_a_session_written_back(run, store, audited, monkeypatch):
+    """A PUT /session already under way can write a just-deleted session back; the
+    revoke checks and deletes it again."""
+    sid, _ = client_session(store, "robot1")
+    real_delete = SessionStore.delete_session
+    calls = []
+
+    def first_delete_is_undone(self, session_id):
+        calls.append(session_id)
+        if len(calls) > 1:
+            real_delete(self, session_id)
+    monkeypatch.setattr(SessionStore, "delete_session", first_delete_is_undone)
+    code, _, err = run("session", "revoke", "--client", "robot1")
+    assert code == 0 and "written back while being revoked" in err
+    assert calls == [sid, sid] and store.read_session_data(sid) is None
+
+
+def test_session_commands_refuse_the_memory_backend(run, store, monkeypatch):
+    monkeypatch.setenv("CREDENZA_STORAGE_BACKEND", "memory")
+    for action in ("list", "revoke"):
+        code, _, err = run("session", action, "--client", "robot1")
+        assert code == 1 and "Memory backend" in err
+
+
+def test_session_commands_refuse_a_missing_sqlite_database(run, store, tmp_path, monkeypatch):
+    missing = tmp_path / "elsewhere" / "sessions.sqlite"
+    monkeypatch.setenv("CREDENZA_STORAGE_BACKEND_URL", str(missing))
+    code, _, err = run("session", "list", "--client", "robot1")
+    assert code == 1 and "does not exist here" in err
+    assert not missing.parent.exists()  # nothing created
+
+
+def test_session_commands_read_an_encrypted_store(run, store, monkeypatch):
+    monkeypatch.setenv("CREDENZA_ENCRYPT_SESSION_DATA", "true")
+    monkeypatch.setenv("CREDENZA_ENCRYPTION_KEY", SERVER_KEY)
+    encrypted = open_store()
+    sid, _ = client_session(encrypted, "robot1")
+    code, out, _ = run("session", "list", "--client", "robot1")
+    assert code == 0 and sid in out
+
+
+def test_wrong_encryption_key_refused_and_nothing_deleted(run, store, audited, monkeypatch):
+    monkeypatch.setenv("CREDENZA_ENCRYPT_SESSION_DATA", "true")
+    monkeypatch.setenv("CREDENZA_ENCRYPTION_KEY", SERVER_KEY)
+    encrypted = open_store()
+    sid, _ = client_session(encrypted, "robot1")
+    monkeypatch.setenv("CREDENZA_ENCRYPTION_KEY", OTHER_KEY)
+    for action in ("list", "revoke"):
+        code, _, err = run("session", action, "--client", "robot1")
+        assert code == 1 and "probably not the server's" in err and "nothing was changed" in err
+    assert encrypted.read_session_data(sid) is not None  # the server's session survives
+    assert audited == []
+
+
+def test_an_unreadable_record_is_skipped(run, store):
+    sid, _ = client_session(store, "robot1")
+    store.backend.setex(store._key("corrupt"), "not json", 600)
+    code, out, err = run("session", "list", "--client", "robot1")
+    assert code == 0 and sid in out and "1 session record(s) could not be read" in err
+    assert store.backend.get(store._key("corrupt")) is not None  # left for the server to deal with
+
+
+@pytest.fixture
+def reloading_server(registry, store, manage, monkeypatch):
+    """The registry written is the one the server configuration names, reloaded every second."""
+    monkeypatch.setenv("CREDENZA_CLIENT_REGISTRY_FILE", str(registry))
+    monkeypatch.setenv("CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL", "1")
+    sleeps = []
+    monkeypatch.setattr(manage.time, "sleep", sleeps.append)
+    return sleeps
+
+
+def test_disable_revoke_sessions(run, registry, store, audited, reloading_server):
+    run("client", "add", "robot1")
+    sid, _ = client_session(store, "robot1")
+    other, _ = client_session(store, "robot2")
+    code, _, err = run("client", "disable", "robot1", "--revoke-sessions")
+    assert code == 0, err
+    assert read(registry)["clients"]["robot1"]["enabled"] is False
+    assert reloading_server == [1.5]  # the server saw the disable before the revoke
+    assert store.read_session_data(sid) is None and store.read_session_data(other) is not None
+    assert [kw["session_id"] for _, kw in audited] == [sid]
+    assert err.index("disabled") < err.index("revoked 1 session(s)")
+
+
+@pytest.mark.parametrize("settings, message", [
+    ({"CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL": "0"}, "restart the server, then run session revoke"),
+    ({"CREDENZA_CLIENT_REGISTRY_FILE": "/elsewhere/client_registry.json"}, "needs the registry the server"),
+    ({"CREDENZA_STORAGE_BACKEND": "memory"}, "Memory backend"),
+])
+def test_disable_revoke_sessions_refused_before_any_change(run, registry, store, audited, reloading_server,
+                                                          monkeypatch, settings, message):
+    run("client", "add", "robot1")
+    sid, _ = client_session(store, "robot1")
+    before = registry.read_text(encoding="utf-8")
+    for name, value in settings.items():
+        monkeypatch.setenv(name, value)
+    code, _, err = run("client", "disable", "robot1", "--revoke-sessions")
+    assert code == 1 and message in err
+    assert registry.read_text(encoding="utf-8") == before  # still enabled
+    assert store.read_session_data(sid) is not None and audited == []
+
+
+def test_disable_without_revoke_leaves_sessions(run, registry, store, audited):
+    run("client", "add", "robot1")
+    sid, _ = client_session(store, "robot1")
+    assert run("client", "disable", "robot1")[0] == 0
+    assert store.read_session_data(sid) is not None and audited == []

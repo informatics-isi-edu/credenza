@@ -25,12 +25,10 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from .api.auth.client.adapters.adapter import list_adapters
 from .api.auth.client.client_registry import load_client_registry
 from .api.auth.oidc_client import OIDCClientFactory
-from .api.session.storage.session_store import SessionStore
-from .api.session.storage.backends.base import create_storage_backend
+from .api.session.storage.factory import create_session_store, resolve_encryption_key
 from .api.common.claim_mapper import build_realm_claim_maps
 from .api.common.util import check_client_scope_coverage, parse_session_max_lifetime
 from .api.common.rate_limit import FixedWindowJitterLimiter
-from .api.common.crypto import AESGCMCodec
 from .api.common.crypto import register_default_hashers
 from .rest.helpers import (is_browser_client, get_request_id, set_auth_cache_headers, client_registry_stamp,
                            parse_reload_interval)
@@ -106,20 +104,10 @@ def load_config(app):
     else:
         app.config["TRUSTED_ISSUERS"] = []
 
-    # Resolve the session data encryption key. Deployments that keep their config files under
-    # version control cannot carry the key in credenza.env, so they leave CREDENZA_ENCRYPTION_KEY
-    # unset and provision a secrets file out of band, the same way client secret files are handled.
-    # The environment wins when both are present.
-    if app.config.get("ENCRYPT_SESSION_DATA", False) and not app.config.get("ENCRYPTION_KEY"):
-        encryption_key_path = app.config.get("ENCRYPTION_KEY_FILE", "secrets/encryption_key.json")
-        if not os.path.exists(encryption_key_path):
-            raise ValueError(f"ENCRYPT_SESSION_DATA is enabled but no encryption key is configured: "
-                             f"set CREDENZA_ENCRYPTION_KEY or provide {encryption_key_path}")
-        with open(encryption_key_path) as f:
-            app.config["ENCRYPTION_KEY"] = json.load(f).get("encryption_key")
-        if not app.config["ENCRYPTION_KEY"]:
-            raise ValueError(f"Missing or empty encryption_key in encryption key file: {encryption_key_path}")
-        logger.info(f"Loaded session data encryption key from: {encryption_key_path}")
+    # Resolve the session data encryption key (environment, else a key file provisioned out of
+    # band); fails startup when encryption is on and there is no key
+    if app.config.get("ENCRYPT_SESSION_DATA", False):
+        app.config["ENCRYPTION_KEY"] = resolve_encryption_key(app.config)
 
     # Load the claim map
     app.config["IDP_CLAIM_MAPS"] = build_realm_claim_maps(app.config.get("OIDC_IDP_PROFILES"))
@@ -185,23 +173,6 @@ def init_logging(app):
     logger.propagate = False
     logger.setLevel(logging.DEBUG if app.config.get("CREDENZA_DEBUG", app.config.get("DEBUG", False)) else logging.INFO)
 
-def load_serialized_kwargs(input_kwargs):
-   if not input_kwargs:
-      return {}
-
-   if isinstance(input_kwargs, dict):
-       return input_kwargs
-
-   try:
-      parsed = json.loads(input_kwargs)
-      if not isinstance(parsed, dict):
-         logger.warning(f"Serialized kwargs should be a JSON object; got {type(parsed).__name__}; using empty dict")
-         return {}
-      return parsed
-   except Exception as e:
-      logger.warning(f"Invalid JSON in serialized kwargs={input_kwargs!r}; using empty dict: {e}")
-      return {}
-
 def create_app():
     app = Flask(__name__)
 
@@ -261,23 +232,12 @@ def create_app():
     init_audit_logger(use_syslog=app.config.get("AUDIT_USE_SYSLOG", True))
     app.config["OIDC_CLIENT_FACTORY"] = OIDCClientFactory(app.config["OIDC_IDP_PROFILES"])
 
-    # To encrypt or not to encrypt (session data). load_config() has already resolved the key from
-    # the environment or the encryption key file, and fails startup when neither supplies one, so
-    # enabling encryption here can never silently degrade to storing session data in the clear.
-    encrypt_session_data = app.config.get("ENCRYPT_SESSION_DATA", False)
-    app.config["CRYPTO_CODEC"] = AESGCMCodec(key=app.config["ENCRYPTION_KEY"]) if encrypt_session_data else None
-
-    # Create the storage backend and instantiate the session store
-    storage_backend = create_storage_backend(app.config.get("STORAGE_BACKEND", "memory"),
-                                             url=app.config.get("STORAGE_BACKEND_URL"),
-                                             **load_serialized_kwargs(app.config.get("STORAGE_BACKEND_KWARGS")))
-
-    app.config["SESSION_STORE"] = SessionStore(
-        storage_backend,
-        ttl=app.config.get("SESSION_TTL", 2100),
-        crypto_codec=app.config["CRYPTO_CODEC"]
-    )
-    logger.debug(f"Encrypt session store data: {encrypt_session_data}")
+    # The session store: backend and encryption from the configuration, built the same way
+    # credenza-manage builds it. load_config() has already resolved the key, and failed startup
+    # when encryption is on without one, so session data is never silently stored in the clear.
+    app.config["SESSION_STORE"] = create_session_store(app.config, app.config.get("ENCRYPTION_KEY"))
+    app.config["CRYPTO_CODEC"] = app.config["SESSION_STORE"].crypto_codec
+    logger.debug(f"Encrypt session store data: {app.config.get('ENCRYPT_SESSION_DATA', False)}")
 
     # Register REST API blueprints
     app.register_blueprint(session_blueprint)
