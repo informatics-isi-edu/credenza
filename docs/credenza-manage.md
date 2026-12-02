@@ -139,26 +139,39 @@ curl -H "Authorization: Bearer $READER" https://localhost/ermrest/catalog/1
 ```
 
 Prefer bearer tokens. `--deriva-cred` writes the same `bearer-token` entry deriva-py's
-own `service-login` writes, keyed by the host name, so any deriva-py client reading that
-credential file uses it. curl, requests and most HTTP clients can send the token
-themselves in an `Authorization: Bearer` header, which the server checks before any
-cookie.
+own `service-login` writes (marked `"auth_type": "service"`), keyed by the host name, so
+any deriva-py client reading that credential file uses it. curl, requests and most HTTP
+clients can send the token themselves in an `Authorization: Bearer` header, which the
+server checks before any cookie.
+
+`--deriva-cred` will not quietly replace a person's login. A host entry holds one when it
+has a `cookie` (a legacy login) or a `bearer-token` not marked `service` (a device login,
+or an older entry). In deriva-py's default credential file (`~/.deriva/credential.json`,
+the current user's or `--owner`'s) that is refused, before a token is minted, unless
+`--replace` is given; in any other file it is replaced with a warning. A replaced login
+is gone, and its session, issued to another client, stays live until it expires, so log
+out first where you can. A token minted earlier (`service`) is replaced without comment.
 
 For clients that can only send a cookie, `--cookiejar PATH` writes a Netscape-format
 cookie file for `curl -b` and `requests`. (A `cookie` entry in a deriva-py credential
-file is a person's legacy login, so `--deriva-cred` never writes one.) A cookie works only under the name the server uses. Without
-`--cookie-name`, `token mint` works the name out as the server does, from the server's
-configuration (see [Running It](#running-it)): `CREDENZA_COOKIE_NAME` when set, else
-`webauthn` when `CREDENZA_ENABLE_LEGACY_API` is true, else `credenza`. Away from the
-server's configuration, pass `--cookie-name`. A cookie under the wrong name is not an
-error: the server ignores it and treats the request as anonymous.
+file is a person's legacy login, so `--deriva-cred` never writes one.) A cookie works
+only under the name the server uses. Without `--cookie-name`, `token mint` works the
+name out as the server does, from the server's configuration (see
+[Running It](#running-it)): `CREDENZA_COOKIE_NAME` when set, else `webauthn` when
+`CREDENZA_ENABLE_LEGACY_API` is true, else `credenza`. Away from the server's
+configuration, pass `--cookie-name`. A cookie under the wrong name is not an error: the
+server ignores it and treats the request as anonymous.
 
 Credential and cookie files are written with mode 0600 (never readable by others, even
 while being written), and an existing file keeps its other entries and, when the tool
 runs as root, its owner, so that minting into a service account's file with `sudo` does
 not take the file away from that account. A file the tool creates is the running user's;
 `--owner USER` (as root) gives it, and any directories created for it, to that account
-instead.
+instead. The credential file is rewritten in place under an exclusive lock on the file
+itself, the lock every deriva-py takes on it, so a concurrent deriva-py `login` cannot
+lose the change, or have its own lost. The tool locks only on POSIX systems; on Windows
+it takes no lock, so do not mint into a credential file that something else is writing
+at the same moment.
 
 A test run is shorter than a token's lifetime, so one `token mint` per identity per run is
 enough. `token mint` does not retry: a failure is reported at once with the HTTP status and
@@ -185,7 +198,34 @@ stay authenticated for months. No token lives that long, so a robot holds its cl
 secret and gets itself a fresh token before each one ends: its deriva-py client renews
 at 80% of the token's lifetime, revokes the token it replaced, and re-reads the secret
 each time, so a rotated secret takes effect without a restart. This needs a deriva-py
-that supports `client-credentials` entries in its credential file.
+that reads a client-credentials file.
+
+The robot's configuration lives in its own file, `~/.deriva/client-credentials.json`,
+apart from the tokens in `~/.deriva/credential.json`, which older deriva-py tools rewrite
+whole and would otherwise erase the robot's secret from:
+
+```json
+{
+  "version": 1,
+  "hosts": {
+    "catalog.example.org": {
+      "client_id": "curation-bot",
+      "auth_method": "client_secret_basic",
+      "client_secret": "...",
+      "resource": ["urn:deriva:rest:service:all"]
+    }
+  }
+}
+```
+
+An entry names its secret inline (`client_secret`) or in a file (`client_secret_file`),
+and may give a `token_url` (default `https://<host>/authn/token`). For a host with an
+entry, deriva-py's `get_credential()` returns it, and a `DerivaBinding` uses the renewing
+credential in preference to any token stored for that host. Every writer of the file
+(this tool and deriva-py's `install-robot`) holds an exclusive lock on
+`client-credentials.json.lock` while it reads and changes the file, then replaces the
+file in one step, so a reader never sees it half written. A file of another `version` is
+refused, not rewritten.
 
 `robot add` sets up both sides in one step, on the host the robot runs on:
 
@@ -199,15 +239,17 @@ sudo credenza-manage robot add curation-bot catalog.example.org \
   sets another). Its idle TTL equals that lifetime, so its sessions last the full
   lifetime however busy or quiet the robot is; it renews about every 19 hours at the
   default. `client list` shows it as kind `robot`.
-- The secret is generated and never printed. It goes into a `client-credentials` entry
-  for the host in the daemon's deriva-py credential file (`~/.deriva/credential.json`
-  of `--owner`, or `--deriva-cred PATH`), inline by default; other entries in the file
-  are kept. With `--secret-out PATH` the secret goes in a file of its own (mode 0600)
-  that the entry names, which suits secrets mounted from a secret store.
+- The secret is generated and never printed. It goes into the host's entry in the
+  daemon's client-credentials file (`~/.deriva/client-credentials.json` of `--owner`, or
+  `--client-credentials-file PATH`), inline by default; other hosts in the file are kept.
+  With `--secret-out PATH` the secret goes in a file of its own (mode 0600) that the
+  entry names, which suits secrets mounted from a secret store.
 - `--owner` gives the files, and any directories created for them, to the daemon's
-  account; it needs root.
-- If writing the files fails, the client is removed from the registry again, so a
-  failed run leaves nothing behind.
+  account; it needs root. The lock file next to the client-credentials file goes to the
+  owner of its directory, so the daemon's own deriva-py can take the same lock.
+- A client-credentials file this tool cannot write (another version) is refused before
+  the client is registered. If writing the files fails, the client is removed from the
+  registry again, so a failed run leaves nothing behind.
 - `--check` gets a token with the stored secret, prints the session the robot gets
   (its identity and attributes), and revokes the token. While the server has not yet
   reloaded the registry it retries, up to the reload interval plus a margin
@@ -218,13 +260,15 @@ For a robot on another host, `--export PATH` writes a setup bundle (the host, to
 and entry, secret inline, mode 0600) instead of local files; copy it to the robot's
 host and install it there with `deriva-credenza-auth-utils --host HOST install-robot PATH`
 (the host must match the bundle's; `--secret-out FILE` keeps the secret in a file of its
-own), which deletes the bundle. The bundle carries the secret, so move it as you would the secret.
+own), which puts the entry in that account's `~/.deriva/client-credentials.json` (or
+`--client-credentials-file FILE`) and deletes the bundle. The bundle carries the secret,
+so move it as you would the secret.
 
 To rotate a robot's secret, point `client rotate-secret` at where the robot reads it;
 the new secret is then written there and not printed:
 
 ```sh
-sudo credenza-manage client rotate-secret curation-bot --deriva-cred ~curbot/.deriva/credential.json
+sudo credenza-manage client rotate-secret curation-bot --client-credentials-file ~curbot/.deriva/client-credentials.json
 credenza-manage client rotate-secret curation-bot --secret-out /run/secrets/curation-bot
 credenza-manage client rotate-secret curation-bot --export cb.bundle --hostname catalog.example.org
 ```
@@ -451,8 +495,8 @@ list; prefer the generated secret, `--secret-file`, or the prompt.
 | `client update <id>` | Change the settings given. |
 | `client set-field <id> <field> <json>` / `client unset-field <id> <field>` | Set or remove any field the server reads. |
 | `client set-claim <id> <key> <json>` / `client unset-claim <id> <key>` | Set or remove one `additional_claims` key. |
-| `client rotate-secret <id> [<secret>\|random] [--secret-file PATH]` | Rotate a `client_secret` client's secret; with `--deriva-cred`, `--secret-out` or `--export`, write it where a robot reads it. |
-| `robot add <id> <host>` | Register a robot and write its daemon's credential entry (or an `--export` bundle). |
+| `client rotate-secret <id> [<secret>\|random] [--secret-file PATH]` | Rotate a `client_secret` client's secret; with `--client-credentials-file`, `--secret-out` or `--export`, write it where a robot reads it. |
+| `robot add <id> <host>` | Register a robot and write its daemon's client-credentials entry (or an `--export` bundle). |
 | `client enable <id>` / `client disable <id>` | Allow or stop new tokens for a client. |
 | `client delete <id>` | Remove a client. |
 | `client list` / `client show <id>` | Inspect the registry; secrets are never shown. |

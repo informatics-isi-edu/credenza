@@ -134,7 +134,6 @@ class TokenRequestError(ManageError):
         self.status = status
 
 
-# ---------------------------------------------------------------------------
 # small helpers
 
 def utc_now() -> str:
@@ -250,7 +249,6 @@ def read_secret_file(path: str) -> str:
     return secret
 
 
-# ---------------------------------------------------------------------------
 # the server's configuration, read as the server reads it (env_config.py)
 
 def server_config() -> dict:
@@ -349,7 +347,6 @@ def report_reload(path: str, wait_seconds) -> None:
                  f"(CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL)")
 
 
-# ---------------------------------------------------------------------------
 # registry file I/O
 
 def registry_path(args) -> str:
@@ -369,19 +366,27 @@ def registry_path(args) -> str:
 
 
 @contextlib.contextmanager
-def registry_lock(path: str):
-    """Hold an exclusive lock on <registry>.lock for a read-modify-write of the registry,
-    so two concurrent runs cannot lose each other's change. POSIX only (fcntl); on other
-    platforms there is no locking."""
+def sidecar_lock(path: str):
+    """Hold an exclusive lock on <path>.lock for a read-modify-write of a file that is
+    written by atomic replacement (the registry, a client-credentials file), so two
+    concurrent writers cannot lose each other's change. The lock is on a sidecar because
+    the file itself is replaced, not rewritten. A lock file created by root goes to the
+    owner of its directory, so the account that owns the files (a robot daemon) can take
+    the same lock. POSIX only: fcntl.flock, which deriva-py's portalocker also takes on
+    POSIX; on other platforms there is no locking."""
     try:
         import fcntl  # POSIX only
     except ImportError:
-        log.debug("no fcntl on this platform; the registry is not locked")
+        log.debug(f"no fcntl on this platform; {path} is not locked")
         yield
         return
     lock_path = os.path.realpath(path) + ".lock"
+    created = not os.path.exists(lock_path)
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
+        if created and os.geteuid() == 0:
+            directory = os.stat(os.path.dirname(lock_path))
+            os.fchown(fd, directory.st_uid, directory.st_gid)
         fcntl.flock(fd, fcntl.LOCK_EX)
         log.debug(f"locked {lock_path}")
         yield
@@ -394,13 +399,13 @@ _written = []
 
 
 def locked(func):
-    """Wrap a command that changes the registry: run it under registry_lock(), then, if
+    """Wrap a command that changes the registry: run it under sidecar_lock(), then, if
     it wrote the registry, wait for or report the server's reload (report_reload)."""
     def run(args):
         wait_seconds = wait_interval() if getattr(args, "wait", False) else None
         path = registry_path(args)
         _written.clear()
-        with registry_lock(path):
+        with sidecar_lock(path):
             result = func(args)
         if result == 0 and _written:
             report_reload(_written[-1], wait_seconds)
@@ -506,7 +511,6 @@ def get_entry(doc: dict, client_id: str) -> dict:
     return entry
 
 
-# ---------------------------------------------------------------------------
 # commands
 
 def parse_grant_types(value) -> list:
@@ -1077,27 +1081,26 @@ def cmd_secret(args) -> int:
 
     if args.secret_file is not None and args.new_secret is not None:
         raise ManageError("give the new secret either as an argument or with --secret-file, not both")
-    targeted = bool(args.deriva_cred or args.secret_out or args.export)
+    cc_file = args.client_credentials_file
+    targeted = bool(cc_file or args.secret_out or args.export)
     if args.export and not args.hostname:
         raise ManageError("--export needs --hostname: the bundle names the host the robot works with")
     if (args.hostname or args.token_url) and not args.export:
         raise ManageError("--hostname and --token-url apply to --export")
-    if args.owner and not (args.deriva_cred or args.secret_out):
-        raise ManageError("--owner applies to files written with --deriva-cred or --secret-out")
-    if args.deriva_cred:
+    if args.owner and not (cc_file or args.secret_out):
+        raise ManageError("--owner applies to files written with --client-credentials-file or --secret-out")
+    if cc_file:
         # Check the target before changing the registry, as the write will see it: a
         # rotation that leaves any of the client's robots with the old secret breaks that
         # robot at its next renewal, so it is refused while nothing has changed yet.
-        creds = read_json_file(args.deriva_cred, "credential file")
-        entries = [he[CLIENT_CREDENTIALS_KEY] for he in creds.values()
-                   if isinstance(he, dict) and isinstance(he.get(CLIENT_CREDENTIALS_KEY), dict)
-                   and he[CLIENT_CREDENTIALS_KEY].get("client_id") == args.client_id]
+        hosts = read_client_credentials_file(cc_file)["hosts"]
+        entries = [e for e in hosts.values() if isinstance(e, dict) and e.get("client_id") == args.client_id]
         if not entries:
-            raise ManageError(f"no {CLIENT_CREDENTIALS_KEY} entry for {args.client_id} in {args.deriva_cred}")
+            raise ManageError(f"no entry for {args.client_id} in {cc_file}")
         uncovered = sorted({e["client_secret_file"] for e in entries if "client_secret_file" in e
                             and not (args.secret_out and same_file(e["client_secret_file"], args.secret_out))})
         if uncovered:
-            raise ManageError(f"{args.client_id}'s entries in {args.deriva_cred} read the secret from "
+            raise ManageError(f"{args.client_id}'s entries in {cc_file} read the secret from "
                               f"{', '.join(uncovered)}; add --secret-out {uncovered[0]} so it is updated too")
     resolve_owner(args.owner)  # refuse a bad --owner before changing anything
 
@@ -1181,7 +1184,6 @@ def cmd_show(args) -> int:
     return 0
 
 
-# ---------------------------------------------------------------------------
 # mint: client_credentials tokens and the files clients read them from
 
 def default_token_url(hostname: str) -> str:
@@ -1317,29 +1319,101 @@ def read_json_file(path: str, what: str) -> dict:
     return data
 
 
-def merge_deriva_credential(path: str, hostname: str, token: str, *, owner=None) -> None:
+def update_in_place(path: str, update, *, what: str, owner=None) -> None:
+    """Read-modify-write a JSON file in place, under an exclusive lock on the file itself.
+
+    This is the protocol for deriva-py's credential file: every deriva-py, old or new,
+    locks that file itself and rewrites it in place, so a writer that replaced it, or
+    locked a sidecar, would not exclude them. update(data) changes the parsed object, or
+    raises to leave the file as it was. The file keeps mode 0600 and its owner; one that
+    did not exist is created with mode 0600 and, with owner (uid, gid), given to that
+    account. The lock is fcntl.flock, the same lock deriva-py's portalocker takes on
+    POSIX; on other platforms there is no locking.
+    """
+    try:
+        import fcntl  # POSIX only
+    except ImportError:
+        fcntl = None
+    target = os.path.realpath(path)
+    make_dirs_owned(os.path.dirname(target), owner)
+    try:
+        fd = os.open(target, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        created = True
+    except FileExistsError:
+        fd = os.open(target, os.O_RDWR)
+        created = False
+    try:
+        with os.fdopen(fd, "r+", encoding="utf-8", newline="\n") as fh:
+            if created and owner is not None and sys.platform != "win32":
+                os.fchown(fh.fileno(), *owner)
+                log.debug(f"gave {target} to {owner[0]}:{owner[1]}")
+            if fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                log.debug(f"locked {target}")
+            text = fh.read()
+            try:
+                data = json.loads(text) if text.strip() else {}
+            except json.JSONDecodeError as ex:
+                raise ManageError(f"cannot read {what} {path}: {ex}")
+            if not isinstance(data, dict):
+                raise ManageError(f"{what} {path} is not a JSON object")
+            update(data)
+            fh.seek(0)
+            fh.truncate()
+            fh.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+            if sys.platform != "win32":
+                os.fchmod(fh.fileno(), 0o600)
+    except BaseException:
+        if created:
+            os.unlink(target)
+        raise
+
+
+def holds_login(entry) -> bool:
+    """Whether a deriva-py credential file host entry holds a person's login: a cookie
+    (a legacy login), or a bearer-token not marked as a service token (a device login,
+    or an older entry with no auth_type)."""
+    if not isinstance(entry, dict):
+        return False
+    return "cookie" in entry or ("bearer-token" in entry and entry.get("auth_type") != "service")
+
+
+def login_replacement_refused(path: str, hostname: str) -> str:
+    return (f"{path} holds a login for {hostname}; the token would replace it, and that login's session would "
+            f"stay live until it expires. Log out first, write to another file, or add --replace")
+
+
+def merge_deriva_credential(path: str, hostname: str, token: str, *, owner=None, protect_login=False) -> None:
     """Write the token into a deriva-py credential file entry for hostname.
 
     The entry is the one deriva-py's own service-login writes: a bearer-token with
     auth_type "service". A cookie entry in that file is a person's legacy login, so a
     minted token is never written as one. Only the token keys are replaced: other
-    hosts, and other keys in hostname's entry (such as a robot's client-credentials),
-    are left in place.
+    hosts, and any other keys in hostname's entry, are left in place.
+
+    Replacing a person's login (holds_login) is refused with protect_login (deriva-py's
+    default credential file, unless --replace), and otherwise warned about: that login
+    is lost, and its session, issued to another client, stays live until it expires.
     """
-    creds = read_json_file(path, "credential file")
-    log.debug(f"credential file {path}: " + (f"{len(creds)} host entries" if creds else "new"))
-    entry = creds.get(hostname)
-    if not isinstance(entry, dict):
-        entry = {}
-    for key in ("bearer-token", "cookie", "auth_type"):
-        entry.pop(key, None)
-    kept = sorted(entry)
-    if kept:
-        log.debug(f"keeping other keys in the {hostname} entry: {kept}")
-    entry["bearer-token"] = token
-    entry["auth_type"] = "service"
-    creds[hostname] = entry
-    write_private_file(path, json.dumps(creds, indent=2, ensure_ascii=False) + "\n", owner=owner)
+    def update(creds):
+        log.debug(f"credential file {path}: " + (f"{len(creds)} host entries" if creds else "new"))
+        entry = creds.get(hostname)
+        if holds_login(entry):
+            if protect_login:
+                raise ManageError(login_replacement_refused(path, hostname))
+            log.warning(f"replacing the login for {hostname} in {path}; its session stays live until it expires")
+        entry = dict(entry) if isinstance(entry, dict) else {}
+        for key in ("bearer-token", "cookie", "auth_type"):
+            entry.pop(key, None)
+        kept = sorted(entry)
+        if kept:
+            log.debug(f"keeping other keys in the {hostname} entry: {kept}")
+        entry["bearer-token"] = token
+        entry["auth_type"] = "service"
+        creds[hostname] = entry
+    update_in_place(path, update, what="credential file", owner=owner)
 
 
 def merge_cookiejar(path: str, hostname: str, token: str, *, cookie_name: str, owner=None,
@@ -1371,8 +1445,21 @@ def merge_cookiejar(path: str, hostname: str, token: str, *, cookie_name: str, o
 def cmd_mint(args) -> int:
     if args.owner and not (args.deriva_cred or args.cookiejar):
         raise ManageError("--owner applies to files written with --deriva-cred or --cookiejar")
+    if args.replace and not args.deriva_cred:
+        raise ManageError("--replace applies to --deriva-cred")
     owner_info = resolve_owner(args.owner)  # refuse a bad --owner before getting a token
     owner = owner_info[:2] if owner_info else None
+    protect_login = False
+    if args.deriva_cred:
+        # A person's login in deriva-py's default credential file (the current user's, or
+        # --owner's) is replaced only with --replace. Checked here too, so the refusal
+        # comes before a token is minted; the write checks again under the file's lock.
+        defaults = [default_deriva_credential_file()]
+        if owner_info:
+            defaults.append(default_deriva_credential_file(owner_info[2]))
+        protect_login = not args.replace and any(same_file(args.deriva_cred, d) for d in defaults)
+        if protect_login and holds_login(read_json_file(args.deriva_cred, "credential file").get(args.hostname)):
+            raise ManageError(login_replacement_refused(args.deriva_cred, args.hostname))
     if args.cookiejar and not args.cookie_name:
         args.cookie_name = server_cookie_name()
         log.debug(f"cookie name {args.cookie_name!r} from the server configuration")
@@ -1382,7 +1469,7 @@ def cmd_mint(args) -> int:
                          resources=args.resource or (), scopes=args.scope or (), ttl=args.ttl)
     token = body["access_token"]
     if args.deriva_cred:
-        merge_deriva_credential(args.deriva_cred, args.hostname, token, owner=owner)
+        merge_deriva_credential(args.deriva_cred, args.hostname, token, owner=owner, protect_login=protect_login)
         log.info(f"wrote bearer-token for {args.hostname} to {args.deriva_cred}")
     if args.cookiejar:
         merge_cookiejar(args.cookiejar, args.hostname, token, cookie_name=args.cookie_name, owner=owner,
@@ -1392,7 +1479,6 @@ def cmd_mint(args) -> int:
     return 0
 
 
-# ---------------------------------------------------------------------------
 # robot: long-running daemons that renew their own tokens (ADR-0010 Section 3.7)
 
 ROBOT_KIND = "robot"
@@ -1419,14 +1505,53 @@ def resolve_owner(owner_name):
 
 
 def default_deriva_credential_file(home=None) -> str:
-    """deriva-py's default credential file (deriva.core.DEFAULT_CREDENTIAL_FILE,
+    """deriva-py's default credential file of tokens (deriva.core.DEFAULT_CREDENTIAL_FILE,
     ~/.deriva/credential.json), in the given home directory or the current user's.
-    Written out here because credenza-manage does not depend on deriva-py."""
+    deriva-py's paths are written out here because credenza-manage does not depend on it."""
     return os.path.join(home or os.path.expanduser("~"), ".deriva", "credential.json")
 
 
+CLIENT_CREDENTIALS_FILE_VERSION = 1
+
+
+def default_client_credentials_file(home=None) -> str:
+    """deriva-py's default client-credentials file (deriva.core.DEFAULT_CLIENT_CREDENTIALS_FILE,
+    ~/.deriva/client-credentials.json), in the given home directory or the current user's."""
+    return os.path.join(home or os.path.expanduser("~"), ".deriva", "client-credentials.json")
+
+
+def read_client_credentials_file(path: str) -> dict:
+    """A deriva-py client-credentials file: {"version": 1, "hosts": {hostname: entry}}.
+
+    It holds robots' configuration, apart from the tokens in credential.json, which
+    older tools rewrite whole. A file that does not exist reads as empty; another
+    version is refused rather than rewritten.
+    """
+    doc = read_json_file(path, "client-credentials file")
+    if not doc:
+        return {"version": CLIENT_CREDENTIALS_FILE_VERSION, "hosts": {}}
+    if doc.get("version") != CLIENT_CREDENTIALS_FILE_VERSION:
+        raise ManageError(f"client-credentials file {path} has version {doc.get('version')!r}; this tool "
+                          f"handles version {CLIENT_CREDENTIALS_FILE_VERSION}")
+    if not isinstance(doc.get("hosts"), dict):
+        raise ManageError(f"client-credentials file {path} has no hosts object")
+    return doc
+
+
+def update_client_credentials_file(path: str, update, *, owner=None) -> None:
+    """Read-modify-write a client-credentials file under its sidecar lock, then replace
+    it atomically (mode 0600, owner kept). update(hosts) changes the hosts object and
+    returns whether anything changed; keys this tool does not know are kept."""
+    target = os.path.realpath(path)
+    make_dirs_owned(os.path.dirname(target), owner)
+    with sidecar_lock(target):
+        doc = read_client_credentials_file(target)
+        if update(doc["hosts"]):
+            write_private_file(target, json.dumps(doc, indent=2, ensure_ascii=False) + "\n", owner=owner)
+
+
 def client_credentials_entry(client_id: str, resources, *, secret=None, secret_file=None, token_url=None) -> dict:
-    """The deriva-py credential-file entry that selects the renewing credential
+    """The client-credentials file entry that selects deriva-py's renewing credential
     (ADR-0010 Section 6.3): the secret inline, or the path of a file holding it."""
     entry: dict = {"client_id": client_id, "auth_method": "client_secret_basic"}
     if secret_file is not None:
@@ -1440,17 +1565,14 @@ def client_credentials_entry(client_id: str, resources, *, secret=None, secret_f
 
 
 def merge_client_credentials(path: str, hostname: str, entry: dict, *, owner=None) -> None:
-    """Put a client-credentials entry under hostname in a deriva-py credential file,
-    leaving other hosts and the host entry's other keys (a bearer-token) in place."""
-    creds = read_json_file(path, "credential file")
-    host_entry = creds.get(hostname)
-    if not isinstance(host_entry, dict):
-        host_entry = {}
-    if CLIENT_CREDENTIALS_KEY in host_entry:
-        log.info(f"replacing the existing {CLIENT_CREDENTIALS_KEY} entry for {hostname} in {path}")
-    host_entry[CLIENT_CREDENTIALS_KEY] = entry
-    creds[hostname] = host_entry
-    write_private_file(path, json.dumps(creds, indent=2, ensure_ascii=False) + "\n", owner=owner)
+    """Put a robot's entry under hostname in a client-credentials file, leaving other
+    hosts in place."""
+    def update(hosts):
+        if hostname in hosts:
+            log.info(f"replacing the existing entry for {hostname} in {path}")
+        hosts[hostname] = entry
+        return True
+    update_client_credentials_file(path, update, owner=owner)
 
 
 def write_export_bundle(path: str, hostname: str, token_url: str, entry: dict) -> None:
@@ -1535,9 +1657,9 @@ def check_robot(client_id: str, token_url: str, entry: dict, timeout: float) -> 
 def cmd_robot_add(args) -> int:
     """Register a robot client and write what its daemon needs, in one step (ADR-0010
     Section 3.4 add-robot). The secret is generated and never printed."""
-    if args.export and (args.deriva_cred or args.secret_out or args.owner or args.check):
-        raise ManageError("--export writes a bundle for another host: --deriva-cred, --secret-out, --owner and "
-                          "--check do not apply")
+    if args.export and (args.client_credentials_file or args.secret_out or args.owner or args.check):
+        raise ManageError("--export writes a bundle for another host: --client-credentials-file, --secret-out, "
+                          "--owner and --check do not apply")
     owner_info = resolve_owner(args.owner)
     owner = owner_info[:2] if owner_info else None
 
@@ -1578,6 +1700,11 @@ def cmd_robot_add(args) -> int:
     check_grants_for_client(entry, refuse=True)
     check_lifetimes(entry)
 
+    cred_path = None
+    if not args.export:
+        cred_path = args.client_credentials_file or default_client_credentials_file(
+            owner_info[2] if owner_info else None)
+        read_client_credentials_file(cred_path)  # refuse one this tool cannot write before registering
     token_url = args.token_url or default_token_url(args.hostname)
     cred_entry = client_credentials_entry(args.client_id, resources,
                                           secret=None if args.secret_out else secret,
@@ -1604,9 +1731,9 @@ def cmd_robot_add(args) -> int:
                 write_private_file(args.secret_out, secret + "\n", owner=owner)
                 created_secret_file = None if existed else args.secret_out
                 log.info(f"wrote the robot's secret to {args.secret_out}")
-            cred_path = args.deriva_cred or default_deriva_credential_file(owner_info[2] if owner_info else None)
+            assert cred_path is not None  # set above when not exporting
             merge_client_credentials(cred_path, args.hostname, cred_entry, owner=owner)
-            log.info(f"wrote the robot's client-credentials entry for {args.hostname} to {cred_path}")
+            log.info(f"wrote the robot's entry for {args.hostname} to {cred_path}")
     except Exception as ex:
         # leave nothing behind: a registry entry whose secret nobody holds is useless
         del doc["clients"][args.client_id]
@@ -1624,26 +1751,26 @@ def cmd_robot_add(args) -> int:
 
 
 def rotate_secret_targets(args, secret: str, client_id: str, entry: dict) -> None:
-    """Write a rotated secret where robots read it (client rotate-secret --deriva-cred,
-    --secret-out, --export). Never prints it."""
+    """Write a rotated secret where robots read it (client rotate-secret
+    --client-credentials-file, --secret-out, --export). Never prints it."""
     owner_info = resolve_owner(args.owner)
     owner = owner_info[:2] if owner_info else None
-    if args.deriva_cred:
-        creds = read_json_file(args.deriva_cred, "credential file")
-        changed = 0
-        for host, host_entry in creds.items():
-            cc = host_entry.get(CLIENT_CREDENTIALS_KEY) if isinstance(host_entry, dict) else None
-            if not isinstance(cc, dict) or cc.get("client_id") != client_id:
-                continue
-            if "client_secret_file" in cc:
-                continue  # its secret file is --secret-out (checked before rotating)
-            cc["client_secret"] = secret
-            changed += 1
+    if args.client_credentials_file:
+        changed = []
+
+        def update(hosts):
+            for cc in hosts.values():
+                if not isinstance(cc, dict) or cc.get("client_id") != client_id:
+                    continue
+                if "client_secret_file" in cc:
+                    continue  # its secret file is --secret-out (checked before rotating)
+                cc["client_secret"] = secret
+                changed.append(cc)
+            return bool(changed)
+        update_client_credentials_file(args.client_credentials_file, update, owner=owner)
         if changed:
-            write_private_file(args.deriva_cred, json.dumps(creds, indent=2, ensure_ascii=False) + "\n",
-                               owner=owner)
-            log.info(f"updated {changed} {CLIENT_CREDENTIALS_KEY} entr{'y' if changed == 1 else 'ies'} in "
-                     f"{args.deriva_cred}")
+            log.info(f"updated {len(changed)} entr{'y' if len(changed) == 1 else 'ies'} in "
+                     f"{args.client_credentials_file}")
     if args.secret_out:
         write_private_file(args.secret_out, secret + "\n", owner=owner)
         log.info(f"wrote the new secret to {args.secret_out}")
@@ -1655,7 +1782,6 @@ def rotate_secret_targets(args, secret: str, client_id: str, entry: dict) -> Non
         log.info(f"wrote a setup bundle with the new secret to {args.export}")
 
 
-# ---------------------------------------------------------------------------
 # argument parsing
 
 REGISTRY_HELP = f"client registry file (default: $CREDENZA_CLIENT_REGISTRY_FILE, else {DEFAULT_REGISTRY})"
@@ -1765,7 +1891,7 @@ def build_parser() -> argparse.ArgumentParser:
         secret_src.add_argument("--secret-file", metavar="PATH",
                                 help=f"read the {CLIENT_SECRET_ADAPTER} adapter's client secret from this file")
 
-    # --- client: entries in the client registry -------------------------------------
+    # client: entries in the client registry
     clients = group("client", "add, change, inspect and remove clients in the client registry")
 
     p = action(clients, "add", "register a client", func=cmd_add_client, uses_registry=True,
@@ -1802,9 +1928,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--secret-file", metavar="PATH", help="read the new secret from this file")
     targets = p.add_argument_group(
         "where a robot reads the new secret (with any of these, the secret is not printed)")
-    targets.add_argument("--deriva-cred", metavar="PATH",
-                         help="replace the inline secret of every client-credentials entry for this client in "
-                              "this deriva-py credential file")
+    targets.add_argument("--client-credentials-file", metavar="PATH",
+                         help="replace the inline secret of every entry for this client in this deriva-py "
+                              "client-credentials file (e.g. ~/.deriva/client-credentials.json)")
     targets.add_argument("--secret-out", metavar="PATH", help="write the new secret to this file (mode 0600)")
     targets.add_argument("--export", metavar="PATH",
                          help="write a setup bundle with the new secret for deriva-credenza-auth-utils "
@@ -1838,7 +1964,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("client_id")
     p.add_argument("key")
 
-    # --- secret: client secrets outside the registry --------------------------------
+    # secret: client secrets outside the registry
     secrets_group = group("secret", "make client secrets and their hashes, for registries generated at "
                                     "deploy time")
 
@@ -1852,15 +1978,15 @@ def build_parser() -> argparse.ArgumentParser:
                                           '"client_secret_hash": ...}', func=cmd_secret_generate,
                uses_registry=False)
 
-    # --- robot: long-running daemons that renew their own tokens -----------------------
+    # robot: long-running daemons that renew their own tokens
     robots = group("robot", "set up robot daemons, which hold a client secret and renew their own tokens")
 
     p = action(robots, "add", "register a robot and write what its daemon needs", func=cmd_robot_add,
                uses_registry=True,
                description="Register a robot client (client_credentials, client_secret adapter, an idle TTL "
                            "equal to its absolute lifetime so its session lasts that long whatever its "
-                           "activity), generate its secret, and write the client-credentials entry its "
-                           "daemon's deriva-py reads, with the secret inline or in a separate file. The "
+                           "activity), generate its secret, and write the entry its daemon's deriva-py reads "
+                           "into a client-credentials file, with the secret inline or in a separate file. The "
                            "secret is never printed. With --export, write a setup bundle for another host "
                            "instead.")
     p.add_argument("client_id")
@@ -1881,9 +2007,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-session-ttl", type=positive_int, metavar="SECONDS",
                    help="idle TTL (default: the absolute lifetime; must not exceed it)")
     files = p.add_argument_group("the robot's files")
-    files.add_argument("--deriva-cred", metavar="PATH",
-                       help="the deriva-py credential file to write the entry into (default: "
-                            "~/.deriva/credential.json of --owner, or of the current user)")
+    files.add_argument("--client-credentials-file", metavar="PATH",
+                       help="the deriva-py client-credentials file to write the entry into (default: "
+                            "~/.deriva/client-credentials.json of --owner, or of the current user)")
     files.add_argument("--secret-out", metavar="PATH",
                        help="keep the secret in this file (mode 0600), named by the entry, instead of inline; "
                             "suits secrets mounted from a secret store")
@@ -1903,7 +2029,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="how long --check retries while the server has not yet reloaded the registry (default: "
                         "the server's reload interval plus a margin; 10 s when that is unknown)")
 
-    # --- token: tokens for a client -----------------------------------------------
+    # token: tokens for a client
     tokens = group("token", "get tokens for a client")
 
     p = action(tokens, "mint", "get a token with the client_credentials grant and print it", func=cmd_mint,
@@ -1922,7 +2048,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--scope", action="append", metavar="SCOPE", help="scope to request; repeatable")
     p.add_argument("--ttl", type=positive_int, metavar="SECONDS",
                    help="requested token lifetime; the server clamps it")
-    p.add_argument("--deriva-cred", metavar="PATH", help="also write the token into this deriva-py credential file")
+    p.add_argument("--deriva-cred", metavar="PATH",
+                   help="also write the token into this deriva-py credential file, as a service bearer-token")
+    p.add_argument("--replace", action="store_true",
+                   help="with --deriva-cred, replace a person's login for the host in deriva-py's default credential "
+                        "file (~/.deriva/credential.json), which is otherwise refused; other files only warn")
     p.add_argument("--cookie-name", metavar="NAME",
                    help="cookie name for --cookiejar; must be the server's (default: worked out "
                         "as the server does, from CREDENZA_COOKIE_NAME or CREDENZA_ENABLE_LEGACY_API in this "
