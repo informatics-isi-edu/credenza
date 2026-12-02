@@ -965,14 +965,6 @@ def test_mint_deriva_cred_bearer_merges(run, token_endpoint, tmp_path):
                           "bearer-token": "tok-123", "auth_type": "service"}
 
 
-def test_mint_deriva_cred_cookie_form(run, token_endpoint, tmp_path):
-    cred = tmp_path / "credential.json"
-    cred.write_text(json.dumps({HOST: {"bearer-token": "old", "auth_type": "service"}}))
-    assert run("token", "mint", "svc", HOST, "--secret", "s", "--deriva-cred", str(cred), "--cookie",
-               "--cookie-name", "webauthn")[0] == 0
-    assert json.loads(cred.read_text())[HOST] == {"cookie": "webauthn=tok-123"}
-
-
 def test_mint_deriva_cred_created(run, token_endpoint, tmp_path):
     cred = tmp_path / "new" / "credential.json"
     assert run("token", "mint", "svc", HOST, "--secret", "s", "--deriva-cred", str(cred))[0] == 0
@@ -987,11 +979,6 @@ def test_mint_deriva_cred_not_json(run, token_endpoint, tmp_path):
     code, _, err = run("token", "mint", "svc", HOST, "--secret", "s", "--deriva-cred", str(cred))
     assert code == 1 and "cannot read credential file" in err
     assert cred.read_text() == "not json"
-
-
-def test_mint_cookie_requires_deriva_cred(run):
-    code, _, err = run("token", "mint", "svc", HOST, "--secret", "s", "--cookie")
-    assert code == 1 and "--deriva-cred" in err
 
 
 def test_mint_cookiejar(run, token_endpoint, tmp_path):
@@ -1029,11 +1016,8 @@ def test_mint_cookie_name_follows_server_configuration(run, token_endpoint, tmp_
     """Without --cookie-name, the cookie name is worked out as the server does."""
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    cred = tmp_path / "cred.json"
     jar_path = tmp_path / "jar"
-    assert run("token", "mint", "svc", HOST, "--secret", "s", "--deriva-cred", str(cred), "--cookie",
-               "--cookiejar", str(jar_path))[0] == 0
-    assert json.loads(cred.read_text())[HOST] == {"cookie": f"{expected}=tok-123"}
+    assert run("token", "mint", "svc", HOST, "--secret", "s", "--cookiejar", str(jar_path))[0] == 0
     jar = http.cookiejar.MozillaCookieJar()
     jar.load(str(jar_path))
     assert [c.name for c in jar] == [expected]

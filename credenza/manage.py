@@ -1317,12 +1317,14 @@ def read_json_file(path: str, what: str) -> dict:
     return data
 
 
-def merge_deriva_credential(path: str, hostname: str, token: str, *, cookie_name=None, owner=None) -> None:
+def merge_deriva_credential(path: str, hostname: str, token: str, *, owner=None) -> None:
     """Write the token into a deriva-py credential file entry for hostname.
 
-    The bearer form is the entry deriva-py's own service-login writes. Only the
-    token keys are replaced: other hosts, and other keys in hostname's entry (such
-    as a robot's client-credentials), are left in place.
+    The entry is the one deriva-py's own service-login writes: a bearer-token with
+    auth_type "service". A cookie entry in that file is a person's legacy login, so a
+    minted token is never written as one. Only the token keys are replaced: other
+    hosts, and other keys in hostname's entry (such as a robot's client-credentials),
+    are left in place.
     """
     creds = read_json_file(path, "credential file")
     log.debug(f"credential file {path}: " + (f"{len(creds)} host entries" if creds else "new"))
@@ -1334,11 +1336,8 @@ def merge_deriva_credential(path: str, hostname: str, token: str, *, cookie_name
     kept = sorted(entry)
     if kept:
         log.debug(f"keeping other keys in the {hostname} entry: {kept}")
-    if cookie_name:
-        entry["cookie"] = f"{cookie_name}={token}"
-    else:
-        entry["bearer-token"] = token
-        entry["auth_type"] = "service"
+    entry["bearer-token"] = token
+    entry["auth_type"] = "service"
     creds[hostname] = entry
     write_private_file(path, json.dumps(creds, indent=2, ensure_ascii=False) + "\n", owner=owner)
 
@@ -1370,13 +1369,11 @@ def merge_cookiejar(path: str, hostname: str, token: str, *, cookie_name: str, o
 
 
 def cmd_mint(args) -> int:
-    if args.cookie and not args.deriva_cred:
-        raise ManageError("--cookie applies to --deriva-cred; give --deriva-cred too")
     if args.owner and not (args.deriva_cred or args.cookiejar):
         raise ManageError("--owner applies to files written with --deriva-cred or --cookiejar")
     owner_info = resolve_owner(args.owner)  # refuse a bad --owner before getting a token
     owner = owner_info[:2] if owner_info else None
-    if (args.cookie or args.cookiejar) and not args.cookie_name:
+    if args.cookiejar and not args.cookie_name:
         args.cookie_name = server_cookie_name()
         log.debug(f"cookie name {args.cookie_name!r} from the server configuration")
     token_url = args.token_url or default_token_url(args.hostname)
@@ -1385,9 +1382,8 @@ def cmd_mint(args) -> int:
                          resources=args.resource or (), scopes=args.scope or (), ttl=args.ttl)
     token = body["access_token"]
     if args.deriva_cred:
-        merge_deriva_credential(args.deriva_cred, args.hostname, token,
-                                cookie_name=args.cookie_name if args.cookie else None, owner=owner)
-        log.info(f"wrote {'cookie' if args.cookie else 'bearer-token'} for {args.hostname} to {args.deriva_cred}")
+        merge_deriva_credential(args.deriva_cred, args.hostname, token, owner=owner)
+        log.info(f"wrote bearer-token for {args.hostname} to {args.deriva_cred}")
     if args.cookiejar:
         merge_cookiejar(args.cookiejar, args.hostname, token, cookie_name=args.cookie_name, owner=owner,
                         expires_in=body.get("expires_in"), secure=token_url.startswith("https:"))
@@ -1600,7 +1596,8 @@ def cmd_robot_add(args) -> int:
                                 client_credentials_entry(args.client_id, resources, secret=secret,
                                                          token_url=args.token_url))
             log.info(f"wrote the robot's setup bundle to {args.export}; on the robot's host, run "
-                     f"deriva-credenza-auth-utils install-robot {os.path.basename(args.export)}")
+                     f"deriva-credenza-auth-utils --host {args.hostname} install-robot "
+                     f"{os.path.basename(args.export)}")
         else:
             if args.secret_out:
                 existed = os.path.exists(args.secret_out)
@@ -1926,10 +1923,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ttl", type=positive_int, metavar="SECONDS",
                    help="requested token lifetime; the server clamps it")
     p.add_argument("--deriva-cred", metavar="PATH", help="also write the token into this deriva-py credential file")
-    p.add_argument("--cookie", action="store_true",
-                   help="write the --deriva-cred entry as a cookie instead of a bearer-token")
     p.add_argument("--cookie-name", metavar="NAME",
-                   help="cookie name for --cookie and --cookiejar; must be the server's (default: worked out "
+                   help="cookie name for --cookiejar; must be the server's (default: worked out "
                         "as the server does, from CREDENZA_COOKIE_NAME or CREDENZA_ENABLE_LEGACY_API in this "
                         f"environment, else {DEFAULT_COOKIE_NAME}). Bearer tokens need no cookie name")
     p.add_argument("--cookiejar", metavar="PATH", help="also write the token into this Netscape-format cookie file")

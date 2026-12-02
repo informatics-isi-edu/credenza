@@ -144,9 +144,9 @@ credential file uses it. curl, requests and most HTTP clients can send the token
 themselves in an `Authorization: Bearer` header, which the server checks before any
 cookie.
 
-For clients that can only send a cookie, `--deriva-cred ... --cookie` writes a `cookie`
-entry instead, and `--cookiejar PATH` writes a Netscape-format cookie file for `curl -b`
-and `requests`. A cookie works only under the name the server uses. Without
+For clients that can only send a cookie, `--cookiejar PATH` writes a Netscape-format
+cookie file for `curl -b` and `requests`. (A `cookie` entry in a deriva-py credential
+file is a person's legacy login, so `--deriva-cred` never writes one.) A cookie works only under the name the server uses. Without
 `--cookie-name`, `token mint` works the name out as the server does, from the server's
 configuration (see [Running It](#running-it)): `CREDENZA_COOKIE_NAME` when set, else
 `webauthn` when `CREDENZA_ENABLE_LEGACY_API` is true, else `credenza`. Away from the
@@ -216,8 +216,9 @@ sudo credenza-manage robot add curation-bot catalog.example.org \
 
 For a robot on another host, `--export PATH` writes a setup bundle (the host, token URL
 and entry, secret inline, mode 0600) instead of local files; copy it to the robot's
-host and install it there with `deriva-credenza-auth-utils install-robot PATH`, which
-deletes the bundle. The bundle carries the secret, so move it as you would the secret.
+host and install it there with `deriva-credenza-auth-utils --host HOST install-robot PATH`
+(the host must match the bundle's; `--secret-out FILE` keeps the secret in a file of its
+own), which deletes the bundle. The bundle carries the secret, so move it as you would the secret.
 
 To rotate a robot's secret, point `client rotate-secret` at where the robot reads it;
 the new secret is then written there and not printed:
