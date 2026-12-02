@@ -1791,6 +1791,18 @@ def test_robot_check_fails_fast_when_server_does_not_reload(run, registry, tmp_p
     assert "robot1" in read(registry)["clients"]
 
 
+def test_robot_check_success_skips_the_reload_note(run, registry, tmp_path, monkeypatch, requests_mock, fake_clock):
+    """A passed check shows the server already uses the robot; a reload note after it is noise."""
+    monkeypatch.setenv("CREDENZA_CLIENT_REGISTRY_FILE", str(registry))
+    monkeypatch.setenv("CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL", "1")
+    mock_robot_endpoints(requests_mock, [{"status_code": 200, "json": {"access_token": "t", "expires_in": 60}}])
+    code, _, err = run("robot", "add", "robot1", ROBOT_HOST, "--client-credentials-file", str(tmp_path / "a.json"),
+                       "--check")
+    assert code == 0 and "robot robot1 checked" in err and "note:" not in err
+    code, _, err = run("robot", "add", "robot2", ROBOT_HOST, "--client-credentials-file", str(tmp_path / "b.json"))
+    assert code == 0 and "note: the server reloads the registry within 1 s" in err
+
+
 def test_robot_check_does_not_retry_other_errors(run, registry, tmp_path, requests_mock, fake_clock):
     token, _, _ = mock_robot_endpoints(requests_mock, [{"status_code": 403, "json": {"error": "access_denied"}}])
     code, _, err = run("robot", "add", "robot1", ROBOT_HOST, "--client-credentials-file", str(tmp_path / "c.json"), "--check")

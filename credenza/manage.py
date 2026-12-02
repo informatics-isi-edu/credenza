@@ -1747,6 +1747,8 @@ def cmd_robot_add(args) -> int:
 
     if args.check:
         check_robot(args.client_id, token_url, cred_entry, check_timeout_for(args, path))
+        # the server has used the new entry, so there is no reload left to report or wait for
+        _written.clear()
     return 0
 
 
