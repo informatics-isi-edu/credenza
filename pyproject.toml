@@ -31,7 +31,8 @@ classifiers = [
 dependencies = [
   "flask",
   "requests",
-  "authlib",
+  "authlib>=1.6",
+  "joserfc>=1.8",
   "pyjwt",
   "bcrypt",
   "argon2-cffi",
