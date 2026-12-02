@@ -174,6 +174,20 @@ event through `session_id`. The session's permissions at time T are those in its
 `session_attributes_updated` record at or before T. Selectors marked `pii` are omitted when
 `CREDENZA_AUDIT_INCLUDE_PII` is false.
 
+## Client registry reload
+
+With `CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL` set (see `configuration.md`), Credenza reloads
+`client_registry.json` when its modification time changes and writes one of two events. Neither
+is about a session or a request, so neither carries `session_id`, `client_ip` or `user_agent`.
+
+| Event                           | Written when                                                                                                  | Fields                  |
+|---------------------------------|---------------------------------------------------------------------------------------------------------------|-------------------------|
+| `client_registry_reloaded`      | The changed file loaded and replaced the registry.                                                            | `path`, `client_count`  |
+| `client_registry_reload_failed` | The changed file failed to load. The previous registry stays in use. Written once per change of the file. | `path`, `error_type`    |
+
+Each process reloads independently, so a deployment with several Credenza processes writes one event
+per process.
+
 ## What Credenza can and cannot see
 
 Credenza is a relying party: users authenticate at the IdP. A failed password, MFA failure or

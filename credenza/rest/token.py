@@ -26,6 +26,7 @@ from ..api.common.claim_mapper import merge_additional_claims, get_claim_map_for
 from ..api.common.util import end_session, normalize_str_list, get_effective_scopes, MAX_SCOPES, MAX_RESOURCES
 from ..api.common.crypto import verify_pkce
 from .helpers import (
+    get_client_registry,
     validate_client,
     validate_grant_type,
     adapter_authenticate,
@@ -72,7 +73,7 @@ def issue_token():
       client_credentials  -- adapter authentication always required.
     """
     store: SessionStore = current_app.config["SESSION_STORE"]
-    client_registry: ClientRegistry = current_app.config["CLIENT_REGISTRY"]
+    client_registry: ClientRegistry = get_client_registry(current_app)
     proof_ctx = ProofContext(request.form.to_dict(flat=False), dict(request.headers))
 
     # Resolve client record; returns None for unknown clients when ALLOW_UNREGISTERED_CLIENTS
@@ -124,7 +125,7 @@ def revoke_token():
     Public clients need only provide client_id.
     """
     store: SessionStore = current_app.config["SESSION_STORE"]
-    client_registry: ClientRegistry = current_app.config["CLIENT_REGISTRY"]
+    client_registry: ClientRegistry = get_client_registry(current_app)
     proof_ctx = ProofContext(request.form.to_dict(flat=False), dict(request.headers))
 
     # Identify the client (registered and enabled).

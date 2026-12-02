@@ -22,6 +22,7 @@ from ..api.common.claim_mapper import resolve_claim, get_claim_map_for_realm
 from ..api.common.util import get_effective_scopes, get_request_resource_args
 from .session import session_identity_claims
 from .helpers import (
+    get_client_registry,
     validate_client,
     adapter_authenticate,
     get_request_id,
@@ -54,7 +55,7 @@ def introspect_token():
     """
     store = current_app.config["SESSION_STORE"]
     limits = current_app.extensions.get("rate_limits", {})
-    client_registry: ClientRegistry = current_app.config["CLIENT_REGISTRY"]
+    client_registry: ClientRegistry = get_client_registry(current_app)
     proof_ctx = ProofContext(request.form.to_dict(flat=False), dict(request.headers))
 
     # Validate the client

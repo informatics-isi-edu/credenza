@@ -14,6 +14,7 @@
 # limitations under the License.
 #
 from __future__ import annotations
+import os
 import re
 import json
 import time
@@ -22,11 +23,14 @@ import hashlib
 import ipaddress
 import functools
 import logging
+import threading
 from typing import Optional, Mapping
 from flask import Response, request, jsonify, abort, current_app, make_response, g
 from publicsuffix2 import get_sld
 from ..telemetry import audit_event
-from ..api.auth.client.client_registry import ClientRegistry, ClientRecord, DEFAULT_CLIENT_AUTH_MAX_SESSION_TTL
+from ..api.auth.client.client_registry import (
+    ClientRegistry, ClientRecord, DEFAULT_CLIENT_AUTH_MAX_SESSION_TTL, load_client_registry
+)
 from ..api.auth.client.adapters.adapter import ProofContext, AdapterResult, AdapterAuthError, AdapterError
 from ..api.common import client_ip
 from ..api.common.errors import OAuthError
@@ -58,6 +62,75 @@ def limit_or_429(limiter, key, detail):
     resp.headers["Retry-After"] = str(reset_s)
     audit_event("request_rate_limited", detail=detail)
     return resp, remaining, reset_s
+
+
+_client_registry_reload_lock = threading.Lock()
+
+
+def client_registry_mtime(path: str) -> Optional[int]:
+    """Return the registry file's mtime in nanoseconds, or None if it cannot be read."""
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+
+
+def get_client_registry(app) -> ClientRegistry:
+    """
+    Return the client registry, reloading it from disk when it has changed.
+
+    create_app() always installs a registry (an empty one when the file is missing),
+    so this returns None only in an app built without one, as some tests do.
+
+    Reloading is opt-in: with CLIENT_REGISTRY_RELOAD_INTERVAL unset or 0 this returns
+    the registry loaded at startup. When it is set, the registry file's mtime is
+    checked at most once per interval (process-wide, not per request) and the file is
+    reloaded through load_client_registry() whenever the mtime differs from the last
+    one seen. A file that fails to load, including one that disappears between the
+    check and the load, is reported once per change and the last good registry keeps
+    serving.
+
+    The reload runs in the request that finds the check due. Requests never wait for
+    it: while one thread reloads, the others keep the current registry.
+    """
+    interval = app.config.get("CLIENT_REGISTRY_RELOAD_INTERVAL", 0)
+    if not interval:
+        return app.config.get("CLIENT_REGISTRY")
+
+    if time.monotonic() - app.config.get("_CLIENT_REGISTRY_CHECKED_AT", 0.0) < interval:
+        return app.config.get("CLIENT_REGISTRY")
+
+    if not _client_registry_reload_lock.acquire(blocking=False):
+        # another thread is checking or reloading right now
+        return app.config.get("CLIENT_REGISTRY")
+    try:
+        # another thread may have finished a check between the test above and the lock
+        now = time.monotonic()
+        if now - app.config.get("_CLIENT_REGISTRY_CHECKED_AT", 0.0) < interval:
+            return app.config.get("CLIENT_REGISTRY")
+        app.config["_CLIENT_REGISTRY_CHECKED_AT"] = now
+
+        path = app.config.get("CLIENT_REGISTRY_FILE", "config/client_registry.json")
+        mtime = client_registry_mtime(path)
+        if mtime is None or mtime == app.config.get("_CLIENT_REGISTRY_MTIME"):
+            return app.config.get("CLIENT_REGISTRY")
+
+        # Record the mtime before loading, so a file that fails to load is reported
+        # once rather than at every interval, and is retried when it changes again.
+        app.config["_CLIENT_REGISTRY_MTIME"] = mtime
+        try:
+            reloaded = load_client_registry(path, missing_ok=False)
+        except Exception as ex:
+            logger.error(f"Client registry reload from {path} failed; keeping the last good registry: {ex}")
+            audit_event("client_registry_reload_failed", path=path, error_type=type(ex).__name__)
+            return app.config.get("CLIENT_REGISTRY")
+
+        app.config["CLIENT_REGISTRY"] = reloaded
+        logger.info(f"Client registry reloaded from {path}: {len(reloaded.clients)} clients")
+        audit_event("client_registry_reloaded", path=path, client_count=len(reloaded.clients))
+        return reloaded
+    finally:
+        _client_registry_reload_lock.release()
 
 
 def validate_client(client_registry:ClientRegistry, proof_context:ProofContext):

@@ -34,7 +34,7 @@ from .api.common.util import check_client_scope_coverage, parse_session_max_life
 from .api.common.rate_limit import FixedWindowJitterLimiter
 from .api.common.crypto import AESGCMCodec
 from .api.common.crypto import register_default_hashers
-from .rest.helpers import is_browser_client, get_request_id, set_auth_cache_headers
+from .rest.helpers import is_browser_client, get_request_id, set_auth_cache_headers, client_registry_mtime
 from .rest.session import session_blueprint
 from .rest.login import login_blueprint
 from .rest.device import device_blueprint
@@ -131,7 +131,20 @@ def load_config(app):
     # Optional client registry (OAuth2/RS/M2M) config
     logger.debug(f"Registered client authentication adapters: {set(list_adapters().keys())}")
     client_registry_path = app.config.get("CLIENT_REGISTRY_FILE", "config/client_registry.json")
+    # mtime first: if the file changes while it loads, the next reload check picks it up
+    app.config["_CLIENT_REGISTRY_MTIME"] = client_registry_mtime(client_registry_path)
     app.config["CLIENT_REGISTRY"] = load_client_registry(client_registry_path)
+    try:
+        app.config["CLIENT_REGISTRY_RELOAD_INTERVAL"] = float(app.config.get("CLIENT_REGISTRY_RELOAD_INTERVAL") or 0)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL must be a number of seconds, "
+            f"got {app.config.get('CLIENT_REGISTRY_RELOAD_INTERVAL')!r}")
+    if app.config["CLIENT_REGISTRY_RELOAD_INTERVAL"] < 0:
+        raise ValueError("CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL must not be negative")
+    if app.config["CLIENT_REGISTRY_RELOAD_INTERVAL"]:
+        logger.info(f"Client registry reload enabled: checking {client_registry_path} "
+                    f"every {app.config['CLIENT_REGISTRY_RELOAD_INTERVAL']:g} s")
 
     _default_realm = app.config.get("DEFAULT_REALM")
     if _default_realm:

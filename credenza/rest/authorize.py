@@ -18,7 +18,7 @@ import logging
 from secrets import token_urlsafe
 from urllib.parse import urlencode, urlsplit
 from flask import Blueprint, request, redirect, abort, current_app
-from .helpers import perf_logged, get_request_id
+from .helpers import perf_logged, get_request_id, get_client_registry
 from ..telemetry import audit_event
 from ..api.session.storage.session_store import TRANSIENT_DATA_TTL
 from ..api.common.crypto import generate_nonce
@@ -79,7 +79,7 @@ def authorize():
       - All other param errors: redirect to redirect_uri with error/error_description params.
     """
     store = current_app.config["SESSION_STORE"]
-    client_registry = current_app.config["CLIENT_REGISTRY"]
+    client_registry = get_client_registry(current_app)
     factory = current_app.config["OIDC_CLIENT_FACTORY"]
     realm = current_app.config["DEFAULT_REALM"]
 

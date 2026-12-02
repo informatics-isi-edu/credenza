@@ -446,9 +446,14 @@ def fingerprint_client_record(client_rec: ClientRecord) -> str:
     return hashlib.sha256(js.encode("utf-8")).hexdigest()
 
 
-def load_client_registry(path: str) -> ClientRegistry:
+def load_client_registry(path: str, *, missing_ok: bool = True) -> ClientRegistry:
     """
     Load client registry JSON from `path` and instantiate adapters.
+
+    A missing file yields an empty registry when `missing_ok` is true (the default,
+    used at startup, where a deployment may have no registry at all) and raises
+    FileNotFoundError otherwise (used when reloading a running registry, where a file
+    that vanishes mid-reload must not replace every client with none).
 
     Keyed input expected:
       - top-level `clients` MUST be an object mapping client_key -> client-spec
@@ -470,6 +475,8 @@ def load_client_registry(path: str) -> ClientRegistry:
         with open(path, "r", encoding="utf-8") as fh:
             registry_data = json.load(fh)
     except FileNotFoundError:
+        if not missing_ok:
+            raise
         logger.error(f"client registry file not found at {path}; returning empty registry")
         return ClientRegistry(version="0", clients={})
 

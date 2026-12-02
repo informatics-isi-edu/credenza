@@ -21,6 +21,7 @@ from flask import Blueprint, request, redirect, current_app, abort, render_templ
 
 from ..telemetry import audit_event, audit_identity
 from ..api.session.storage.session_store import CONSENT_DEFAULT_TTL
+from .helpers import get_client_registry
 
 logger = logging.getLogger(__name__)
 
@@ -194,7 +195,7 @@ def consent_page():
         abort(400, description="Missing pending parameter")
 
     store = current_app.config["SESSION_STORE"]
-    registry = current_app.config.get("CLIENT_REGISTRY")
+    registry = get_client_registry(current_app)
 
     pending = store.get_pending_consent(pending_key)
     if not pending:
@@ -250,7 +251,7 @@ def consent_page():
 @consent_blueprint.route("/authorize/consent", methods=["POST"])
 def consent_submit():
     store = current_app.config["SESSION_STORE"]
-    registry = current_app.config.get("CLIENT_REGISTRY")
+    registry = get_client_registry(current_app)
 
     pending_key = request.form.get("pending")
     action = request.form.get("action")

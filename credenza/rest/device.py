@@ -18,7 +18,7 @@ import logging
 from datetime import datetime, timezone
 from flask import Blueprint, request, jsonify, redirect, abort, current_app, g, render_template_string
 from secrets import token_hex
-from .helpers import perf_logged, adapter_authenticate, GrantType, ip_rate_limited
+from .helpers import perf_logged, adapter_authenticate, GrantType, ip_rate_limited, get_client_registry
 from ..telemetry import audit_event, audit_identity_snapshot
 from ..telemetry.audit.attributes import audit_session_attributes
 from ..api.common.crypto import generate_nonce
@@ -61,7 +61,7 @@ def start_device_flow():
 
     # RFC 8628 compliance: require client_id and validate against registry when available.
     client_id = request.form.get("client_id") or request.args.get("client_id")
-    client_registry = current_app.config.get("CLIENT_REGISTRY")
+    client_registry = get_client_registry(current_app)
 
     if client_registry is not None:
         if not client_id:
