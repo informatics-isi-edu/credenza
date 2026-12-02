@@ -44,6 +44,9 @@ dependencies = [
   "publicsuffix2"
 ]
 
+[project.scripts]
+credenza-manage = "credenza.manage:main"
+
 [project.optional-dependencies]
 dev = [
   "pytest",
@@ -56,6 +59,7 @@ dev = [
 
 [tool.setuptools.packages.find]
 where = ["."]
+exclude = ["test", "test.*"]
 
 [tool.setuptools]
 zip-safe = false

@@ -1,0 +1,1570 @@
+#
+# Copyright 2026 University of Southern California
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+"""credenza-manage: manage the clients in Credenza's client registry.
+
+Creates, changes and removes any kind of client (confidential with any registered
+adapter, or public), and mints client_credentials tokens. Edits client_registry.json
+directly (see docs/ADR-0010-credenza-manage-cli.md).
+Every write is validated with the server's own loader before it replaces the file,
+is atomic, and keeps the previous content in <registry>.bak.
+
+Output convention: stdout carries only a command's result (a generated secret, a
+token, list and show output), so it can be captured (SECRET=$(credenza-manage
+client add ...)). Status, errors and --debug output are logged to stderr. Secret and
+token values are never logged.
+"""
+import argparse
+import contextlib
+import datetime
+import getpass
+import http.cookiejar
+import json
+import logging
+import os
+import secrets
+import shutil
+import sys
+import tempfile
+import time
+
+import bcrypt
+import requests
+
+from credenza import env_config
+from credenza.api.auth.client import DEFAULT_CLIENT_AUTH_MAX_SESSION_TTL
+from credenza.api.auth.client.adapters.adapter import list_adapters
+from credenza.api.auth.client.client_registry import load_client_registry
+from credenza.api.common.grant_type import GrantType
+from credenza.rest.helpers import parse_reload_interval
+
+PROG = "credenza-manage"
+DEFAULT_REGISTRY = "config/client_registry.json"
+DEFAULT_RESOURCE = "urn:deriva:rest:service:all"
+# server default for absolute_session_lifetime_seconds (CREDENZA_MAX_ABSOLUTE_SESSION_LIFETIME_SECONDS)
+DEFAULT_ABSOLUTE_LIFETIME = 86400
+NEW_REGISTRY_VERSION = "1"
+CLIENT_SECRET_ADAPTER = "client_secret"
+
+# Grant types the token endpoint implements, under the names registry files use.
+SUPPORTED_GRANT_TYPES = {
+    "client_credentials": GrantType.CLIENT_CREDENTIALS,
+    "device_code": GrantType.DEVICE_CODE,
+    "authorization_code": GrantType.AUTHORIZATION_CODE,
+    "token_exchange": GrantType.TOKEN_EXCHANGE,
+}
+# The grant that authenticates the client itself, so a public client cannot use it: the
+# server answers 500, finding no adapter. (token_exchange skips client authentication for
+# a public client instead, which is allowed but warned about.)
+CONFIDENTIAL_ONLY_GRANTS = {GrantType.CLIENT_CREDENTIALS}
+
+# Adapter keys that hold secret material; only the secret options write them.
+SECRET_ADAPTER_KEYS = ("client_secret", "client_secret_hash", "client_secret_hash_scheme")
+
+# bcrypt hashes at most 72 bytes: bcrypt >= 5 refuses longer input, older versions
+# silently ignore the rest, so any secret sharing the first 72 bytes would match.
+MAX_SECRET_BYTES = 72
+
+# Client fields load_client_registry() reads, with the JSON type each must have. The
+# server's loader applies bool() and list() to some of them, so a value of the wrong type
+# changes meaning silently ("false" is true; "read" becomes ["r", "e", "a", "d"]).
+# set-field and unset-field accept only these, so a misspelled field cannot slip through
+# (the loader ignores unknown keys). Not here: "adapter", changed through client
+# add/update and rotate-secret, which keep secret material off the command line; and
+# "public", changed through client update --public/--adapter, which keep it consistent
+# with the adapter.
+_STR_LIST = "list of strings"
+FIELD_TYPES = {
+    "desc": "string",
+    "realm": "string",
+    "enabled": "boolean",
+    "allowed_grant_types": _STR_LIST,
+    "allowed_auth_methods": _STR_LIST,
+    "allowed_resources": _STR_LIST,
+    "default_resources": _STR_LIST,
+    "allowed_scopes": _STR_LIST,
+    "default_scopes": _STR_LIST,
+    "allowed_claims": _STR_LIST,
+    "additional_claims": "object",
+    "allowed_redirect_uris": _STR_LIST,
+    "allowed_introspection_resources": _STR_LIST,
+    "introspection_include_claims": _STR_LIST,
+    "allowed_token_exchange_targets": _STR_LIST,
+    "max_session_ttl_seconds": "positive integer",
+    "absolute_session_lifetime_seconds": "positive integer",
+    "require_consent": "boolean",
+    "consent_display_name": "string",
+    "consent_labels": "object of strings",
+}
+SETTABLE_FIELDS = tuple(FIELD_TYPES)
+# operator metadata this tool maintains (ignored by the server)
+METADATA_FIELDS = ("created_at", "secret_rotated_at", "kind")
+DEFAULT_COOKIE_NAME = env_config.DEFAULT_COOKIE_NAME
+TOKEN_REQUEST_TIMEOUT = 30
+
+# not __name__, which is "__main__" under python -m credenza.manage
+LOGGER_NAME = "credenza.manage"
+# libraries whose debug output is useful with --debug (registry validation, HTTP)
+DEBUG_LOGGERS = ("credenza", "urllib3")
+
+log = logging.getLogger(LOGGER_NAME)
+
+
+class ManageError(Exception):
+    """An error reported to the operator without a traceback."""
+
+
+# ---------------------------------------------------------------------------
+# small helpers
+
+def utc_now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class CliFormatter(logging.Formatter):
+    """Plain messages for status, "credenza-manage: error: ..." for problems.
+
+    With --debug every line also carries a timestamp, level and logger name.
+    """
+
+    def __init__(self, debug: bool):
+        super().__init__("%(asctime)s %(levelname)s %(name)s: %(message)s" if debug else "%(message)s")
+        self.debug = debug
+
+    def format(self, record):
+        text = super().format(record)
+        if not self.debug and record.levelno >= logging.WARNING:
+            text = f"{PROG}: {record.levelname.lower()}: {text}"
+        return text
+
+
+def configure_logging(debug: bool):
+    """Send this tool's log records (and, with --debug, its libraries') to stderr.
+
+    Returns a function that restores the loggers' previous state, so main() can be
+    called repeatedly in one process (as the tests do) without stacking handlers or
+    leaving library loggers changed.
+    """
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(CliFormatter(debug))
+    level = logging.DEBUG if debug else logging.INFO
+    names = (LOGGER_NAME,) + (DEBUG_LOGGERS if debug else ())
+    saved = []
+    for name in names:
+        logger = logging.getLogger(name)
+        saved.append((logger, logger.level, logger.propagate))
+        logger.addHandler(handler)
+        logger.setLevel(level)
+        logger.propagate = False
+
+    def restore():
+        for logger, prev_level, prev_propagate in saved:
+            logger.removeHandler(handler)
+            logger.setLevel(prev_level)
+            logger.propagate = prev_propagate
+
+    return restore
+
+
+def split_list(value: str) -> list:
+    """Parse a comma-separated option value into a list, dropping empty items."""
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
+def positive_int(value: str) -> int:
+    try:
+        n = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not an integer: {value!r}")
+    if n <= 0:
+        raise argparse.ArgumentTypeError(f"must be positive: {value!r}")
+    return n
+
+
+def parse_json(value: str, what: str):
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError as ex:
+        raise ManageError(f"{what} is not valid JSON: {ex}")
+
+
+def generate_secret() -> str:
+    """256 random bits, URL-safe. Never starts with "-", so it can follow an option on a
+    command line (--secret "$SECRET") without being taken for one."""
+    while True:
+        secret = secrets.token_urlsafe(32)
+        if not secret.startswith("-"):
+            return secret
+
+
+def check_secret(secret: str) -> None:
+    if not secret:
+        raise ManageError("the client secret is empty; an empty secret would authenticate with no password")
+    if len(secret.encode("utf-8")) > MAX_SECRET_BYTES:
+        raise ManageError(f"the client secret is longer than {MAX_SECRET_BYTES} bytes, bcrypt's limit; "
+                          f"use a shorter one (a generated secret is 43)")
+
+
+def hash_secret(secret: str) -> str:
+    """Hash a client secret in the form the client_secret adapter verifies."""
+    check_secret(secret)
+    return "bcrypt:" + bcrypt.hashpw(secret.encode("utf-8"), bcrypt.gensalt()).decode("ascii")
+
+
+def supplied_secret(args):
+    """The secret given with --secret or --secret-file, or None to generate one."""
+    if getattr(args, "secret_file", None) is not None:
+        return read_secret_file(args.secret_file)
+    return getattr(args, "secret", None)
+
+
+def read_secret_file(path: str) -> str:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            secret = fh.read().strip()
+    except OSError as ex:
+        raise ManageError(f"cannot read secret file {path}: {ex}")
+    if not secret:
+        raise ManageError(f"secret file {path} is empty")
+    log.debug(f"client secret from {path}")
+    return secret
+
+
+# ---------------------------------------------------------------------------
+# the server's configuration, read as the server reads it (env_config.py)
+
+def server_config() -> dict:
+    """CREDENZA_* settings from the environment, the first credenza.env found, and the
+    server defaults, decoded, as the server's load_config() reads them."""
+    return env_config.read_env_config()
+
+
+def server_ceiling():
+    """The server's absolute-lifetime ceiling (CREDENZA_MAX_ABSOLUTE_SESSION_LIFETIME_SECONDS)."""
+    value = server_config().get("MAX_ABSOLUTE_SESSION_LIFETIME_SECONDS", DEFAULT_ABSOLUTE_LIFETIME)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        log.warning(f"ignoring CREDENZA_MAX_ABSOLUTE_SESSION_LIFETIME_SECONDS={value!r}: not a positive "
+                    f"number; assuming the default {DEFAULT_ABSOLUTE_LIFETIME} s")
+        return DEFAULT_ABSOLUTE_LIFETIME
+    return int(value)
+
+
+def server_cookie_name() -> str:
+    """The session cookie name the server uses (CREDENZA_COOKIE_NAME, else by legacy mode)."""
+    return env_config.cookie_name(server_config())
+
+
+def server_default_resource() -> str:
+    """The deployment's default resource (CREDENZA_LEGACY_DEFAULT_RESOURCE), which
+    client add uses when no --resources is given."""
+    value = server_config().get("LEGACY_DEFAULT_RESOURCE")
+    return value if isinstance(value, str) and value else DEFAULT_RESOURCE
+
+
+def server_reload_interval():
+    """The server's CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL in seconds (0 when reloading
+    is off), validated as the server validates it; None when the value is invalid (the
+    server would refuse to start)."""
+    value = server_config().get("CLIENT_REGISTRY_RELOAD_INTERVAL")
+    try:
+        return parse_reload_interval(value)
+    except ValueError as ex:
+        log.warning(f"{ex}; the server would not start with it")
+        return None
+
+
+def configured_registry_path() -> str:
+    """The registry file the server's configuration names (CREDENZA_CLIENT_REGISTRY_FILE),
+    else the server's default."""
+    configured = server_config().get("CLIENT_REGISTRY_FILE")
+    return str(configured) if configured else DEFAULT_REGISTRY
+
+
+def same_file(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+# margin added to the reload interval by --wait, so the server's next check is due
+WAIT_MARGIN_SECONDS = 0.5
+
+
+def wait_interval() -> float:
+    """The reload interval --wait waits out; refuses when reloading is off, since then
+    no wait makes the server see the change."""
+    interval = server_reload_interval()
+    if not interval:
+        raise ManageError("--wait needs the server's CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL, and it is "
+                          "unset or 0 here: give this tool the server's value, or restart the server instead")
+    return interval
+
+
+def report_reload(path: str, wait_seconds) -> None:
+    """After a change to the registry, wait for a server to see it (--wait), or say when
+    it will.
+
+    --wait sleeps the reload interval plus a margin, so the server's next check is due
+    and its next request reloads the registry. Without it, a note is printed, but only
+    when the file written is the registry the server configuration (as this tool sees
+    it) names; for any other file, such as one given with --registry for a server
+    configured elsewhere (a container), the tool cannot know and logs at debug level.
+    """
+    if wait_seconds is not None:
+        seconds = wait_seconds + WAIT_MARGIN_SECONDS
+        log.info(f"waiting {seconds:g} s for the server to reload the registry "
+                 f"(CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL is {wait_seconds:g} s)")
+        time.sleep(seconds)
+        return
+    if not same_file(path, configured_registry_path()):
+        log.debug(f"{path} is not the registry the server configuration here names "
+                  f"({configured_registry_path()}); not reporting when a server sees the change")
+        return
+    interval = server_reload_interval()
+    if interval is None:
+        return
+    if interval == 0:
+        log.info("note: the server does not reload the registry (CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL "
+                 "is 0); restart it to apply this change")
+    else:
+        log.info(f"note: the server reloads the registry within {interval:g} s "
+                 f"(CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL)")
+
+
+# ---------------------------------------------------------------------------
+# registry file I/O
+
+def registry_path(args) -> str:
+    """--registry, else CREDENZA_CLIENT_REGISTRY_FILE from the server configuration (the
+    environment or credenza.env), else config/client_registry.json. A relative path is
+    resolved against the current directory."""
+    if getattr(args, "registry", None):
+        source, path = "--registry", args.registry
+    else:
+        configured = server_config().get("CLIENT_REGISTRY_FILE")
+        if configured:
+            source, path = "CREDENZA_CLIENT_REGISTRY_FILE", str(configured)
+        else:
+            source, path = "default", DEFAULT_REGISTRY
+    log.debug(f"client registry: {os.path.abspath(path)} (from {source})")
+    return path
+
+
+@contextlib.contextmanager
+def registry_lock(path: str):
+    """Hold an exclusive lock on <registry>.lock for a read-modify-write of the registry,
+    so two concurrent runs cannot lose each other's change. POSIX only (fcntl); on other
+    platforms there is no locking."""
+    try:
+        import fcntl  # POSIX only
+    except ImportError:
+        log.debug("no fcntl on this platform; the registry is not locked")
+        yield
+        return
+    lock_path = os.path.realpath(path) + ".lock"
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        log.debug(f"locked {lock_path}")
+        yield
+    finally:
+        os.close(fd)
+
+
+# registry files written by the current command (save_document appends)
+_written = []
+
+
+def locked(func):
+    """Wrap a command that changes the registry: run it under registry_lock(), then, if
+    it wrote the registry, wait for or report the server's reload (report_reload)."""
+    def run(args):
+        wait_seconds = wait_interval() if getattr(args, "wait", False) else None
+        path = registry_path(args)
+        _written.clear()
+        with registry_lock(path):
+            result = func(args)
+        if result == 0 and _written:
+            report_reload(_written[-1], wait_seconds)
+        return result
+    run.__name__ = func.__name__
+    return run
+
+
+def default_file_mode() -> int:
+    """The mode a new file gets under the current umask."""
+    umask = os.umask(0)
+    os.umask(umask)
+    return 0o666 & ~umask
+
+
+def load_document(path: str, *, create: bool = False) -> dict:
+    """Load the registry as a plain JSON document, without the server's normalization.
+
+    With create=True a missing file yields a new, empty registry document.
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except FileNotFoundError:
+        if not create:
+            raise ManageError(f"client registry not found: {path} (use --registry or "
+                              f"CREDENZA_CLIENT_REGISTRY_FILE to name it)")
+        log.debug(f"{path} does not exist; starting a new registry document")
+        return {"version": NEW_REGISTRY_VERSION, "clients": {}}
+    except json.JSONDecodeError as ex:
+        raise ManageError(f"client registry {path} is not valid JSON: {ex}")
+    if not isinstance(doc, dict) or not isinstance(doc.get("clients"), dict):
+        raise ManageError(f"client registry {path} has no 'clients' object")
+    log.debug(f"loaded {path}: version {doc.get('version')!r}, {len(doc['clients'])} clients")
+    return doc
+
+
+def save_document(path: str, doc: dict) -> None:
+    """Validate and atomically write the registry document.
+
+    The new content is written to a temporary file next to the registry and validated
+    with the server's own loader before it replaces the registry, so the registry file
+    never holds content the server would reject (a server reloading the registry, see
+    CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL, could otherwise see it). The temporary
+    file is created with mode 0600, since the registry may hold secrets, and is removed
+    on any failure. The previous content is kept in <registry>.bak. The file's mode,
+    and its owner when run as root, are carried over, so the server can still read a
+    file edited by another account; a new registry gets the umask's default mode. A
+    symlinked registry is written through the link to its target.
+    """
+    target = os.path.realpath(path)
+    existing = None
+    try:
+        existing = os.stat(target)
+    except FileNotFoundError:
+        pass
+
+    directory = os.path.dirname(target)
+    if not os.path.isdir(directory):
+        raise ManageError(f"directory does not exist: {directory}")
+
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=os.path.basename(target) + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+
+        log.debug(f"wrote {tmp}; validating with load_client_registry()")
+        try:
+            validated = load_client_registry(tmp, missing_ok=False)
+        except Exception as ex:
+            log.debug("registry validation failed", exc_info=True)
+            raise ManageError(f"refusing to write {path}: the result fails registry validation: {ex}")
+        log.debug(f"validation passed: {len(validated.clients)} clients")
+
+        mode = (existing.st_mode & 0o7777) if existing is not None else default_file_mode()
+        os.chmod(tmp, mode)
+        log.debug(f"mode {oct(mode)}")
+        if existing is not None:
+            if sys.platform != "win32" and os.geteuid() == 0:
+                os.chown(tmp, existing.st_uid, existing.st_gid)
+                log.debug(f"carried over owner {existing.st_uid}:{existing.st_gid}")
+            shutil.copy2(target, target + ".bak")
+            log.debug(f"previous content saved to {target}.bak")
+
+        os.replace(tmp, target)
+        tmp = None
+        _written.append(target)
+        log.debug(f"replaced {target}")
+    finally:
+        if tmp is not None and os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def get_entry(doc: dict, client_id: str) -> dict:
+    entry = doc["clients"].get(client_id)
+    if entry is None:
+        raise ManageError(f"no such client: {client_id}")
+    if not isinstance(entry, dict):
+        raise ManageError(f"client entry for {client_id} is not an object")
+    return entry
+
+
+# ---------------------------------------------------------------------------
+# commands
+
+def parse_grant_types(value) -> list:
+    """Validate grant type names (short or URN form); return them in registry short form."""
+    names = []
+    for item in (value if isinstance(value, list) else split_list(value)):
+        try:
+            grant = GrantType(str(item).strip())
+        except ValueError:
+            grant = None
+        short = next((name for name, g in SUPPORTED_GRANT_TYPES.items() if g == grant), None)
+        if short is None:
+            raise ManageError(f"unsupported grant type {item!r}; supported: {', '.join(SUPPORTED_GRANT_TYPES)}")
+        if short not in names:
+            names.append(short)
+    if not names:
+        raise ManageError("at least one grant type is required")
+    return names
+
+
+def grant_names(entry: dict) -> list:
+    """The entry's grants in short form, without raising for unknown ones."""
+    names = []
+    for item in entry.get("allowed_grant_types") or []:
+        try:
+            names.extend(parse_grant_types([item]))
+        except ManageError:
+            pass
+    return names
+
+
+def check_grants_for_client(entry: dict, *, refuse: bool) -> None:
+    """Check the client's grants against its other settings.
+
+    Refused when the command set the settings involved (refuse=True), and only warned
+    about otherwise, so an existing entry that already has the problem stays editable:
+    - an unsupported grant type;
+    - a public client with client_credentials (the server answers 500, finding no
+      adapter to authenticate the client with);
+    - a client_credentials client with no allowed resources (the server answers 500).
+    Always only warned about:
+    - a public client with token_exchange, which the server allows without any client
+      authentication, so anyone holding a user's token can exchange it as this client;
+    - authorization_code without redirect URIs, token_exchange without targets.
+    """
+    def problem(message):
+        if refuse:
+            raise ManageError(message)
+        log.warning(f"{message} (left as it is)")
+
+    grants = entry.get("allowed_grant_types") or []
+    if not grants:
+        return
+    try:
+        names = parse_grant_types(grants)
+    except ManageError as ex:
+        problem(str(ex))
+        names = grant_names(entry)
+    public = bool(entry.get("public"))
+    if public:
+        dead = [g for g in names if SUPPORTED_GRANT_TYPES[g] in CONFIDENTIAL_ONLY_GRANTS]
+        if dead:
+            problem(f"a public client cannot use {', '.join(dead)}: that grant authenticates the client")
+        if "token_exchange" in names:
+            log.warning("a public client's token exchanges are not authenticated: anyone holding a user's token "
+                        "can exchange it as this client")
+    if "client_credentials" in names and not entry.get("allowed_resources"):
+        problem("client_credentials needs at least one allowed resource; without one the server answers 500")
+    if "authorization_code" in names and not entry.get("allowed_redirect_uris"):
+        log.warning("authorization_code needs allowed_redirect_uris (--redirect-uris); without any, /authorize "
+                    "refuses the client")
+    if "token_exchange" in names and not entry.get("allowed_token_exchange_targets"):
+        log.warning("token_exchange needs allowed_token_exchange_targets (--token-exchange-targets); without any, "
+                    "every exchange is refused")
+
+
+def check_adapter_presence(entry: dict) -> None:
+    """A client that is not public must have an adapter; the server answers 500 for
+    every grant otherwise. Warned about only: only hand edits can produce it."""
+    if not entry.get("public") and not isinstance(entry.get("adapter"), dict):
+        log.warning("the client is neither public nor has an adapter: every grant it requests fails with a "
+                    "server error (left as it is; use client update --public or --adapter)")
+
+
+def check_auth_methods(entry: dict) -> None:
+    """allowed_auth_methods must be methods the client's adapter implements (compared
+    case-insensitively, as the adapters do); the client_secret adapter otherwise fails
+    each request with a server error."""
+    methods = entry.get("allowed_auth_methods")
+    if not methods:
+        return
+    if not isinstance(methods, list):
+        raise ManageError("allowed_auth_methods must be a JSON list")
+    if entry.get("public") or not isinstance(entry.get("adapter"), dict):
+        raise ManageError("allowed_auth_methods applies only to a client with an adapter")
+    adapter_class = list_adapters().get(adapter_name(entry) or "")
+    supported = getattr(adapter_class, "SUPPORTED_AUTH_METHODS", None)
+    if supported is not None:
+        known = {m.lower() for m in supported}
+        unknown = [m for m in methods if str(m).strip().lower() not in known]
+        if unknown:
+            raise ManageError(f"the {adapter_name(entry)} adapter does not implement {', '.join(unknown)}; "
+                              f"it supports {', '.join(supported)}")
+
+
+def _lifetime(entry: dict, key: str):
+    """A lifetime field as an int, as the server reads it (int() of the value), or None."""
+    value = entry.get(key)
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise ManageError(f"{key} is {value!r}, not a number of seconds")
+
+
+def check_lifetimes(entry: dict) -> None:
+    """Check a client_credentials client's lifetimes against each other and the server's
+    ceiling. The server applies these fields only to client_credentials sessions, so
+    other clients are not checked.
+
+    An explicit absolute lifetime shorter than the idle TTL is refused: the entry
+    contradicts itself. Anything the server would cap is reported: an absolute
+    lifetime above the ceiling (a warning), and an idle TTL longer than the absolute
+    lifetime the server will apply (a note; the server shortens the idle TTL and
+    expires_in to match, so tokens stay honest).
+    """
+    if "client_credentials" not in grant_names(entry):
+        return
+    idle = _lifetime(entry, "max_session_ttl_seconds") or DEFAULT_CLIENT_AUTH_MAX_SESSION_TTL
+    absolute = _lifetime(entry, "absolute_session_lifetime_seconds")
+    if absolute is not None and absolute < idle:
+        raise ManageError(f"absolute lifetime ({absolute} s) is shorter than the idle TTL ({idle} s); "
+                          f"set them so the absolute lifetime is at least the idle TTL")
+    ceiling = server_ceiling()
+    source = "CREDENZA_MAX_ABSOLUTE_SESSION_LIFETIME_SECONDS"
+    if absolute is not None and absolute > ceiling:
+        log.warning(f"absolute lifetime {absolute} s is above the server's ceiling ({ceiling} s, {source}): "
+                    f"the server ends these sessions at {ceiling} s")
+    effective = min(absolute or ceiling, ceiling)
+    if idle > effective:
+        log.info(f"note: idle TTL {idle} s is longer than the absolute lifetime the server will apply "
+                 f"({effective} s, {source}); the server shortens the idle TTL and expires_in to {effective} s")
+
+
+def parse_claims(value: str) -> dict:
+    claims = parse_json(value, "--claims")
+    if not isinstance(claims, dict):
+        raise ManageError("--claims must be a JSON object")
+    return claims
+
+
+def parse_adapter_config(value) -> dict:
+    """Parse --adapter-config: extra keys for the adapter block, never secret material."""
+    if value is None:
+        return {}
+    config = parse_json(value, "--adapter-config")
+    if not isinstance(config, dict):
+        raise ManageError("--adapter-config must be a JSON object")
+    for key in ("name", "adapter_name"):
+        if key in config:
+            raise ManageError(f"--adapter-config must not set {key!r}; use --adapter")
+    secret_keys = [k for k in SECRET_ADAPTER_KEYS if k in config]
+    if secret_keys:
+        raise ManageError(f"--adapter-config must not carry secrets ({', '.join(secret_keys)}); "
+                          f"use --secret, or let one be generated")
+    return config
+
+
+def adapter_name(entry: dict):
+    adapter = entry.get("adapter")
+    if isinstance(adapter, dict):
+        return adapter.get("name") or adapter.get("adapter_name")
+    return None
+
+
+def make_adapter(name: str, config: dict, secret_arg):
+    """Build an adapter block. For client_secret, return the secret too (generated
+    when not supplied) so the caller can print it; other adapters take no secret."""
+    if name not in list_adapters():
+        raise ManageError(f"unknown adapter {name!r}; registered: {', '.join(sorted(list_adapters()))}")
+    block = {"name": name}
+    block.update(config)
+    if name != CLIENT_SECRET_ADAPTER:
+        if secret_arg is not None:
+            raise ManageError(f"--secret applies only to the {CLIENT_SECRET_ADAPTER} adapter")
+        return block, None
+    secret = secret_arg if secret_arg is not None else generate_secret()
+    block["client_secret_hash"] = hash_secret(secret)
+    return block, secret
+
+
+def resolve_defaults(allowed_arg, defaults_arg, *, fallback):
+    """Return (allowed, defaults) for client add: defaults follow allowed unless given."""
+    allowed = split_list(allowed_arg) if allowed_arg is not None else list(fallback)
+    defaults = split_list(defaults_arg) if defaults_arg is not None else list(allowed)
+    return allowed, defaults
+
+
+def apply_flow_options(entry: dict, args) -> None:
+    """Options for the settings that particular grants and features depend on.
+
+    A list option given as '' clears the field.
+    """
+    for option, field in (("redirect_uris", "allowed_redirect_uris"),
+                          ("token_exchange_targets", "allowed_token_exchange_targets"),
+                          ("auth_methods", "allowed_auth_methods")):
+        value = getattr(args, option)
+        if value is None:
+            continue
+        values = split_list(value)
+        if field == "allowed_auth_methods":
+            # the adapters compare methods case-insensitively; store them as they compare
+            values = [v.lower() for v in values]
+        if values:
+            entry[field] = values
+        else:
+            entry.pop(field, None)
+    if args.require_consent is not None:
+        if args.require_consent:
+            entry["require_consent"] = True
+        else:
+            entry.pop("require_consent", None)
+    if args.consent_display_name is not None:
+        if args.consent_display_name:
+            entry["consent_display_name"] = args.consent_display_name
+        else:
+            entry.pop("consent_display_name", None)
+
+
+def cmd_add_client(args) -> int:
+    path = registry_path(args)
+    doc = load_document(path, create=True)
+    created_file = not os.path.exists(path)
+    if args.client_id in doc["clients"]:
+        raise ManageError(f"client already exists: {args.client_id}")
+
+    if args.public and (args.adapter is not None or args.adapter_config is not None
+                        or args.secret is not None or args.secret_file is not None):
+        raise ManageError("--public clients have no adapter: --adapter, --adapter-config, --secret and "
+                          "--secret-file do not apply")
+    grants = parse_grant_types(args.grant_types) if args.grant_types is not None else (
+        ["device_code"] if args.public else ["client_credentials"])
+    given_secret = supplied_secret(args)
+
+    claims = parse_claims(args.claims) if args.claims is not None else None
+    resources, default_resources = resolve_defaults(args.resources, args.default_resources,
+                                                    fallback=[server_default_resource()])
+    scopes, default_scopes = resolve_defaults(args.scopes, args.default_scopes, fallback=[])
+
+    entry = {}
+    if args.desc is not None:
+        entry["desc"] = args.desc
+    if args.realm is not None:
+        entry["realm"] = args.realm
+    if args.disabled:
+        entry["enabled"] = False
+    secret = None
+    if args.public:
+        entry["public"] = True
+    else:
+        name = args.adapter or CLIENT_SECRET_ADAPTER
+        entry["adapter"], secret = make_adapter(name, parse_adapter_config(args.adapter_config), given_secret)
+    entry["allowed_grant_types"] = grants
+    entry["allowed_resources"] = resources
+    entry["default_resources"] = default_resources
+    entry["allowed_scopes"] = scopes
+    entry["default_scopes"] = default_scopes
+    if args.max_session_ttl is not None:
+        entry["max_session_ttl_seconds"] = args.max_session_ttl
+    if args.absolute_lifetime is not None:
+        entry["absolute_session_lifetime_seconds"] = args.absolute_lifetime
+    if claims is not None:
+        entry["additional_claims"] = claims
+    apply_flow_options(entry, args)
+    check_grants_for_client(entry, refuse=True)
+    check_auth_methods(entry)
+    check_lifetimes(entry)
+
+    now = utc_now()
+    entry["created_at"] = now
+    if secret is not None:
+        entry["secret_rotated_at"] = now
+    log.debug(f"new client {args.client_id}: "
+              f"auth={'public' if args.public else adapter_name(entry)} grants={grants} "
+              f"resources={resources} default_resources={default_resources} "
+              f"scopes={scopes} default_scopes={default_scopes} "
+              f"claims={sorted(claims) if claims else []} "
+              f"secret={'-' if secret is None else ('supplied' if given_secret is not None else 'generated')}")
+
+    doc["clients"][args.client_id] = entry
+    save_document(path, doc)
+    if created_file:
+        log.info(f"created new client registry {path}")
+    log.info(f"added client {args.client_id} to {path}")
+    if secret is not None and given_secret is None:
+        print(secret)
+    return 0
+
+
+def _update_pair(entry: dict, allowed_key: str, defaults_key: str, allowed_arg, defaults_arg) -> None:
+    """Apply --resources/--default-resources (or the scope pair) to an existing entry.
+
+    A new allowed list carries the defaults along only if they were equal to the old
+    allowed list; defaults that were set apart stay as they are, and validation
+    refuses them if they are no longer a subset.
+    """
+    if allowed_arg is not None:
+        old_allowed = entry.get(allowed_key) or []
+        follows = (entry.get(defaults_key) or []) == old_allowed
+        entry[allowed_key] = split_list(allowed_arg)
+        if defaults_arg is None and follows:
+            entry[defaults_key] = list(entry[allowed_key])
+    if defaults_arg is not None:
+        entry[defaults_key] = split_list(defaults_arg)
+
+
+def cmd_update(args) -> int:
+    path = registry_path(args)
+    doc = load_document(path)
+    entry = get_entry(doc, args.client_id)
+
+    # value options: None when not given; --public: False when not given;
+    # --require-consent/--no-require-consent: None when not given
+    options = ("desc", "realm", "resources", "default_resources", "scopes", "default_scopes",
+               "max_session_ttl", "absolute_lifetime", "grant_types", "claims",
+               "redirect_uris", "token_exchange_targets", "auth_methods", "consent_display_name",
+               "adapter", "adapter_config", "secret", "secret_file")
+    given = [o for o in options if getattr(args, o) is not None]
+    if args.public:
+        given.append("public")
+    if args.require_consent is not None:
+        given.append("require_consent")
+    if not given:
+        raise ManageError("nothing to update; give at least one option")
+    secret_given = args.secret is not None or args.secret_file is not None
+    if args.public and (args.adapter is not None or args.adapter_config is not None or secret_given):
+        raise ManageError("--public clients have no adapter: --adapter, --adapter-config, --secret and "
+                          "--secret-file do not apply")
+    if secret_given and args.adapter is None:
+        raise ManageError("use client rotate-secret to rotate a secret; --secret and --secret-file apply "
+                          "with --adapter")
+    given_secret = supplied_secret(args)
+
+    if args.desc is not None:
+        entry["desc"] = args.desc
+    if args.realm is not None:
+        entry["realm"] = args.realm
+    _update_pair(entry, "allowed_resources", "default_resources", args.resources, args.default_resources)
+    _update_pair(entry, "allowed_scopes", "default_scopes", args.scopes, args.default_scopes)
+    if args.max_session_ttl is not None:
+        entry["max_session_ttl_seconds"] = args.max_session_ttl
+    if args.absolute_lifetime is not None:
+        entry["absolute_session_lifetime_seconds"] = args.absolute_lifetime
+    if args.grant_types is not None:
+        entry["allowed_grant_types"] = parse_grant_types(args.grant_types)
+    if args.claims is not None:
+        entry["additional_claims"] = parse_claims(args.claims)
+    apply_flow_options(entry, args)
+
+    secret = None
+    if args.public:
+        entry.pop("adapter", None)
+        entry.pop("secret_rotated_at", None)
+        entry["public"] = True
+    elif args.adapter is not None:
+        entry["adapter"], secret = make_adapter(args.adapter, parse_adapter_config(args.adapter_config),
+                                                given_secret)
+        entry.pop("public", None)
+        if secret is not None:
+            entry["secret_rotated_at"] = utc_now()
+        else:
+            entry.pop("secret_rotated_at", None)
+    elif args.adapter_config is not None:
+        adapter = entry.get("adapter")
+        if not isinstance(adapter, dict):
+            raise ManageError(f"client {args.client_id} has no adapter to configure; use --adapter")
+        adapter.update(parse_adapter_config(args.adapter_config))
+
+    # refuse a problem only if this command set the settings involved; an entry that
+    # already had it is still editable
+    check_grants_for_client(entry, refuse=(args.grant_types is not None or args.public
+                                           or args.resources is not None))
+    check_adapter_presence(entry)
+    check_auth_methods(entry)
+    check_lifetimes(entry)
+
+    save_document(path, doc)
+    log.info(f"updated client {args.client_id} in {path}")
+    if secret is not None and given_secret is None:
+        print(secret)
+    return 0
+
+
+def cmd_set_field(args) -> int:
+    path = registry_path(args)
+    doc = load_document(path)
+    entry = get_entry(doc, args.client_id)
+    _check_settable(args.field)
+    value = parse_json(args.json_value, "field value")
+    _check_field_type(args.field, value)
+    entry[args.field] = value
+    _check_entry_rules(entry, args.field)
+    save_document(path, doc)
+    log.info(f"set {args.field} on client {args.client_id} in {path}")
+    return 0
+
+
+def cmd_unset_field(args) -> int:
+    path = registry_path(args)
+    doc = load_document(path)
+    entry = get_entry(doc, args.client_id)
+    _check_settable(args.field)
+    if args.field not in entry:
+        log.info(f"{args.field} is not set on client {args.client_id}")
+        return 0
+    del entry[args.field]
+    _check_entry_rules(entry, args.field)
+    save_document(path, doc)
+    log.info(f"removed {args.field} from client {args.client_id} in {path}")
+    return 0
+
+
+def _check_settable(field: str) -> None:
+    if field == "adapter":
+        raise ManageError("adapter is changed with client update --adapter/--adapter-config/--public, "
+                          "and its secret with client rotate-secret")
+    if field == "public":
+        raise ManageError("public is changed with client update --public (which removes the adapter) or "
+                          "--adapter (which sets one), so it always matches the client's authentication")
+    if field in METADATA_FIELDS:
+        raise ManageError(f"{field} is maintained by {PROG}")
+    if field not in SETTABLE_FIELDS:
+        raise ManageError(f"unknown client field {field!r}; known fields: {', '.join(SETTABLE_FIELDS)}")
+
+
+def _check_field_type(field: str, value) -> None:
+    """Refuse a JSON value of the wrong type: the server's loader applies bool() and
+    list() to some fields, which would silently change its meaning."""
+    expected = FIELD_TYPES[field]
+    if expected == "string":
+        ok = isinstance(value, str)
+    elif expected == "boolean":
+        ok = isinstance(value, bool)
+    elif expected == _STR_LIST:
+        ok = isinstance(value, list) and all(isinstance(v, str) for v in value)
+    elif expected == "object":
+        ok = isinstance(value, dict)
+    elif expected == "object of strings":
+        ok = isinstance(value, dict) and all(isinstance(v, str) for v in value.values())
+    elif expected == "positive integer":
+        ok = isinstance(value, int) and not isinstance(value, bool) and value > 0
+    else:  # pragma: no cover - FIELD_TYPES uses only the types above
+        ok = True
+    if not ok:
+        raise ManageError(f"{field} must be a JSON {expected}, got {json.dumps(value)}")
+
+
+def _check_entry_rules(entry: dict, field: str) -> None:
+    """The checks client add and update apply, for a field changed by set-field/unset-field."""
+    if field == "allowed_grant_types" and field in entry:
+        entry[field] = parse_grant_types(entry[field])
+    check_grants_for_client(entry, refuse=field in ("allowed_grant_types", "allowed_resources"))
+    if field == "allowed_auth_methods":
+        check_auth_methods(entry)
+    if field in ("max_session_ttl_seconds", "absolute_session_lifetime_seconds"):
+        check_lifetimes(entry)
+
+
+def cmd_secret_generate(args) -> int:
+    """Print a new client secret and its registry form, as JSON."""
+    secret = generate_secret()
+    print(json.dumps({"client_secret": secret, "client_secret_hash": hash_secret(secret)}))
+    return 0
+
+
+def cmd_secret_hash(args) -> int:
+    """Print the registry form of a client secret, for registries generated at deploy time."""
+    if args.secret is not None:
+        secret = args.secret
+    elif args.secret_file is not None:
+        secret = read_secret_file(args.secret_file)
+    else:
+        secret = getpass.getpass("client secret: ")
+        if getpass.getpass("again: ") != secret:
+            raise ManageError("the two entries differ")
+    if not secret:
+        raise ManageError("the secret is empty")
+    print(hash_secret(secret))
+    return 0
+
+
+def cmd_del_client(args) -> int:
+    path = registry_path(args)
+    doc = load_document(path)
+    get_entry(doc, args.client_id)
+    del doc["clients"][args.client_id]
+    save_document(path, doc)
+    log.info(f"deleted client {args.client_id} from {path}")
+    return 0
+
+
+def _set_enabled(args, enabled: bool) -> int:
+    path = registry_path(args)
+    doc = load_document(path)
+    entry = get_entry(doc, args.client_id)
+    state = "enabled" if enabled else "disabled"
+    if bool(entry.get("enabled", True)) == enabled:
+        log.info(f"client {args.client_id} is already {state}")
+        return 0
+    if enabled:
+        # absent means enabled; drop the key rather than writing the default
+        entry.pop("enabled", None)
+    else:
+        entry["enabled"] = False
+    save_document(path, doc)
+    log.info(f"client {args.client_id} {state} in {path}")
+    return 0
+
+
+def cmd_enable(args) -> int:
+    return _set_enabled(args, True)
+
+
+def cmd_disable(args) -> int:
+    return _set_enabled(args, False)
+
+
+def cmd_set_claim(args) -> int:
+    path = registry_path(args)
+    doc = load_document(path)
+    entry = get_entry(doc, args.client_id)
+    value = parse_json(args.json_value, "claim value")
+    claims = entry.get("additional_claims")
+    if claims is None:
+        claims = entry["additional_claims"] = {}
+    elif not isinstance(claims, dict):
+        raise ManageError(f"additional_claims for {args.client_id} is not an object")
+    claims[args.key] = value
+    save_document(path, doc)
+    log.info(f"set claim {args.key} on client {args.client_id} in {path}")
+    return 0
+
+
+def cmd_unset_claim(args) -> int:
+    path = registry_path(args)
+    doc = load_document(path)
+    entry = get_entry(doc, args.client_id)
+    claims = entry.get("additional_claims")
+    if not isinstance(claims, dict) or args.key not in claims:
+        log.info(f"claim {args.key} is not set on client {args.client_id}")
+        return 0
+    del claims[args.key]
+    if not claims:
+        del entry["additional_claims"]
+    save_document(path, doc)
+    log.info(f"removed claim {args.key} from client {args.client_id} in {path}")
+    return 0
+
+
+def cmd_secret(args) -> int:
+    path = registry_path(args)
+    doc = load_document(path)
+    entry = get_entry(doc, args.client_id)
+    adapter = entry.get("adapter")
+    if not isinstance(adapter, dict) or (adapter.get("name") or adapter.get("adapter_name")) != CLIENT_SECRET_ADAPTER:
+        raise ManageError(f"client {args.client_id} does not use the {CLIENT_SECRET_ADAPTER} adapter")
+
+    if args.secret_file is not None and args.new_secret is not None:
+        raise ManageError("give the new secret either as an argument or with --secret-file, not both")
+    if args.secret_file is not None:
+        generated, secret = False, read_secret_file(args.secret_file)
+    else:
+        generated = args.new_secret in (None, "random")
+        secret = generate_secret() if generated else args.new_secret
+    # the hash replaces any plaintext secret or explicit hash scheme the entry had
+    adapter.pop("client_secret", None)
+    adapter.pop("client_secret_hash_scheme", None)
+    adapter["client_secret_hash"] = hash_secret(secret)
+    entry["secret_rotated_at"] = utc_now()
+    save_document(path, doc)
+    log.info(f"rotated the secret of client {args.client_id} in {path}")
+    if generated:
+        print(secret)
+    return 0
+
+
+def _claim_keys(entry: dict) -> str:
+    claims = entry.get("additional_claims")
+    return ",".join(sorted(claims)) if isinstance(claims, dict) and claims else "-"
+
+
+def cmd_list(args) -> int:
+    path = registry_path(args)
+    doc = load_document(path)
+    header = ["client_id", "kind", "auth", "enabled", "realm", "created_at", "secret_rotated_at",
+              "idle_ttl", "absolute_lifetime", "claims"]
+    rows = []
+    for client_id, entry in sorted(doc["clients"].items()):
+        entry = entry if isinstance(entry, dict) else {}
+
+        def field(key):
+            value = entry.get(key)
+            return "-" if value is None else str(value)
+
+        rows.append([
+            client_id,
+            field("kind"),
+            "public" if entry.get("public") else (adapter_name(entry) or "-"),
+            "yes" if entry.get("enabled", True) else "no",
+            field("realm"),
+            field("created_at"),
+            field("secret_rotated_at"),
+            field("max_session_ttl_seconds"),
+            field("absolute_session_lifetime_seconds"),
+            _claim_keys(entry),
+        ])
+    widths = [max(len(r[i]) for r in [header] + rows) for i in range(len(header))]
+    for row in [header] + rows:
+        print("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip())
+    return 0
+
+
+def redact(entry: dict) -> dict:
+    """Copy of a client entry with every secret value replaced by a marker."""
+    shown = json.loads(json.dumps(entry))
+    adapter = shown.get("adapter")
+    if isinstance(adapter, dict):
+        if "client_secret_hash" in adapter:
+            adapter["client_secret_hash"] = "<hash present>"
+        if "client_secret" in adapter:
+            adapter["client_secret"] = "<plaintext secret present>"
+    return shown
+
+
+def cmd_show(args) -> int:
+    path = registry_path(args)
+    doc = load_document(path)
+    entry = get_entry(doc, args.client_id)
+    print(json.dumps({args.client_id: redact(entry)}, indent=2, ensure_ascii=False))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# mint: client_credentials tokens and the files clients read them from
+
+def default_token_url(hostname: str) -> str:
+    return f"https://{hostname}/authn/token"
+
+
+def read_secret(args) -> str:
+    if args.secret is not None:
+        log.debug("client secret from --secret")
+        return args.secret
+    if args.secret_file is not None:
+        return read_secret_file(args.secret_file)
+    log.debug("client secret from prompt")
+    return getpass.getpass(f"client secret for {args.client_id}: ")
+
+
+def request_token(token_url: str, client_id: str, secret: str, *,
+                  resources=(), scopes=(), ttl=None) -> dict:
+    """Run the client_credentials grant against the token endpoint; return the response JSON."""
+    form = [("grant_type", GrantType.CLIENT_CREDENTIALS.value)]
+    form += [("resource", r) for r in resources]
+    if scopes:
+        form.append(("scope", " ".join(scopes)))
+    if ttl is not None:
+        form.append(("requested_ttl_seconds", str(ttl)))
+    # the form carries no secret (that goes in the Authorization header), so it can be logged
+    log.debug(f"POST {token_url} as {client_id} (client_secret_basic): {form}")
+    try:
+        resp = requests.post(token_url, data=form, auth=(client_id, secret), timeout=TOKEN_REQUEST_TIMEOUT)
+    except requests.RequestException as ex:
+        log.debug("token request failed", exc_info=True)
+        raise ManageError(f"token request to {token_url} failed: {ex}")
+    try:
+        body = resp.json()
+    except ValueError:
+        body = None
+    log.debug(f"token endpoint answered HTTP {resp.status_code}"
+              + (f", expires_in={body.get('expires_in')}" if isinstance(body, dict) and resp.status_code == 200 else ""))
+    if resp.status_code != 200:
+        detail = ""
+        if isinstance(body, dict):
+            detail = ": " + " ".join(str(body[k]) for k in ("error", "message", "error_description") if body.get(k))
+        raise ManageError(f"token request to {token_url} failed with HTTP {resp.status_code}{detail}")
+    if not isinstance(body, dict) or not body.get("access_token"):
+        raise ManageError(f"token response from {token_url} has no access_token")
+    return body
+
+
+def replace_private_file(path: str, write) -> None:
+    """Atomically replace a file holding credentials.
+
+    write(tmp_path) fills a temporary file next to the target, created with mode 0600
+    so the credentials are never readable by others, even while being written. The
+    result keeps mode 0600 and, when run as root, an existing file's owner, so that
+    `sudo credenza-manage ...` does not take the file away from the account (a robot
+    daemon) that reads it. A symlink is written through to its target, and the
+    temporary file is removed on any failure.
+    """
+    target = os.path.realpath(path)
+    directory = os.path.dirname(target)
+    os.makedirs(directory, mode=0o750, exist_ok=True)
+    try:
+        existing = os.stat(target)
+    except FileNotFoundError:
+        existing = None
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=os.path.basename(target) + ".", suffix=".tmp")
+    os.close(fd)
+    try:
+        write(tmp)
+        os.chmod(tmp, 0o600)
+        if existing is not None and sys.platform != "win32" and os.geteuid() == 0:
+            os.chown(tmp, existing.st_uid, existing.st_gid)
+            log.debug(f"kept owner {existing.st_uid}:{existing.st_gid} of {target}")
+        os.replace(tmp, target)
+        tmp = None
+    finally:
+        if tmp is not None and os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def write_private_file(path: str, text: str) -> None:
+    """Atomically write a file holding credentials, with mode 0600 (replace_private_file)."""
+    def write(tmp):
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+    replace_private_file(path, write)
+
+
+def cookie_domain(hostname: str) -> str:
+    """The cookie domain for a host[:port]: the host without the port, and without the
+    brackets of an IPv6 literal ("[::1]:8443" -> "::1")."""
+    if hostname.startswith("["):
+        end = hostname.find("]")
+        return hostname[1:end] if end > 0 else hostname.strip("[]")
+    return hostname.split(":", 1)[0]
+
+
+def read_json_file(path: str, what: str) -> dict:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        return {}
+    except (OSError, json.JSONDecodeError) as ex:
+        raise ManageError(f"cannot read {what} {path}: {ex}")
+    if not isinstance(data, dict):
+        raise ManageError(f"{what} {path} is not a JSON object")
+    return data
+
+
+def merge_deriva_credential(path: str, hostname: str, token: str, *, cookie_name=None) -> None:
+    """Write the token into a deriva-py credential file entry for hostname.
+
+    The bearer form is the entry deriva-py's own service-login writes. Only the
+    token keys are replaced: other hosts, and other keys in hostname's entry (such
+    as a robot's client-credentials), are left in place.
+    """
+    creds = read_json_file(path, "credential file")
+    log.debug(f"credential file {path}: " + (f"{len(creds)} host entries" if creds else "new"))
+    entry = creds.get(hostname)
+    if not isinstance(entry, dict):
+        entry = {}
+    for key in ("bearer-token", "cookie", "auth_type"):
+        entry.pop(key, None)
+    kept = sorted(entry)
+    if kept:
+        log.debug(f"keeping other keys in the {hostname} entry: {kept}")
+    if cookie_name:
+        entry["cookie"] = f"{cookie_name}={token}"
+    else:
+        entry["bearer-token"] = token
+        entry["auth_type"] = "service"
+    creds[hostname] = entry
+    write_private_file(path, json.dumps(creds, indent=2, ensure_ascii=False) + "\n")
+
+
+def merge_cookiejar(path: str, hostname: str, token: str, *, cookie_name: str,
+                    expires_in=None, secure: bool = True) -> None:
+    """Write the token as a cookie into a Netscape-format cookie file (curl -b, requests)."""
+    jar = http.cookiejar.MozillaCookieJar()
+    if os.path.exists(path):
+        try:
+            jar.load(path, ignore_discard=True, ignore_expires=True)
+        except (OSError, http.cookiejar.LoadError) as ex:
+            raise ManageError(f"cannot read cookie file {path}: {ex}")
+    domain = cookie_domain(hostname)
+    expires = int(time.time()) + int(expires_in) if expires_in else None
+    log.debug(f"cookie file {path}: {len(jar)} existing cookies; setting {cookie_name} for domain {domain} "
+              f"(secure={secure}, expires={expires})")
+    jar.set_cookie(http.cookiejar.Cookie(
+        version=0, name=cookie_name, value=token,
+        port=None, port_specified=False,
+        domain=domain, domain_specified=False, domain_initial_dot=False,
+        path="/", path_specified=True,
+        secure=secure, expires=expires, discard=expires is None,
+        comment=None, comment_url=None, rest={},
+    ))
+    # MozillaCookieJar.save() opens the file by name; the temporary file already exists
+    # with mode 0600, so the cookie is never written with the umask's mode
+    replace_private_file(path, lambda tmp: jar.save(tmp, ignore_discard=True, ignore_expires=True))
+
+
+def cmd_mint(args) -> int:
+    if args.cookie and not args.deriva_cred:
+        raise ManageError("--cookie applies to --deriva-cred; give --deriva-cred too")
+    if (args.cookie or args.cookiejar) and not args.cookie_name:
+        args.cookie_name = server_cookie_name()
+        log.debug(f"cookie name {args.cookie_name!r} from the server configuration")
+    token_url = args.token_url or default_token_url(args.hostname)
+    secret = read_secret(args)
+    body = request_token(token_url, args.client_id, secret,
+                         resources=args.resource or (), scopes=args.scope or (), ttl=args.ttl)
+    token = body["access_token"]
+    if args.deriva_cred:
+        merge_deriva_credential(args.deriva_cred, args.hostname, token,
+                                cookie_name=args.cookie_name if args.cookie else None)
+        log.info(f"wrote {'cookie' if args.cookie else 'bearer-token'} for {args.hostname} to {args.deriva_cred}")
+    if args.cookiejar:
+        merge_cookiejar(args.cookiejar, args.hostname, token, cookie_name=args.cookie_name,
+                        expires_in=body.get("expires_in"), secure=token_url.startswith("https:"))
+        log.info(f"wrote cookie {args.cookie_name} for {args.hostname} to {args.cookiejar}")
+    print(token)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# argument parsing
+
+REGISTRY_HELP = f"client registry file (default: $CREDENZA_CLIENT_REGISTRY_FILE, else {DEFAULT_REGISTRY})"
+DEBUG_HELP = ("log each step, with Credenza's and the HTTP library's debug output, to stderr "
+              "(secret and token values are never logged)")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """credenza-manage <group> <action>: commands are grouped by what they act on.
+
+    --debug, and --registry for commands that use the registry, are accepted both
+    before the group and after the action. The copies on the actions default to
+    SUPPRESS so that, when absent, they do not overwrite a value given up front.
+    """
+    debug_opt = argparse.ArgumentParser(add_help=False)
+    debug_opt.add_argument("--debug", action="store_true", default=argparse.SUPPRESS, help=DEBUG_HELP)
+    registry_opt = argparse.ArgumentParser(add_help=False)
+    registry_opt.add_argument("--registry", metavar="PATH", default=argparse.SUPPRESS, help=REGISTRY_HELP)
+
+    parser = argparse.ArgumentParser(
+        prog=PROG,
+        description="Administer Credenza: manage the clients in its client registry, get tokens for them, "
+                    "and make client secrets.",
+    )
+    parser.add_argument("--registry", metavar="PATH", help=REGISTRY_HELP)
+    parser.add_argument("--debug", action="store_true", help=DEBUG_HELP)
+    groups = parser.add_subparsers(dest="group", metavar="<group>", required=True)
+
+    def group(name: str, help_text: str):
+        g = groups.add_parser(name, help=help_text, description=help_text[0].upper() + help_text[1:] + ".")
+        return g.add_subparsers(dest="action", metavar="<action>", required=True)
+
+    def action(actions, name: str, help_text: str, *, func, uses_registry: bool, description=None):
+        p = actions.add_parser(name, help=help_text, description=description or (help_text[0].upper()
+                                                                                    + help_text[1:] + "."),
+                               parents=[debug_opt] + ([registry_opt] if uses_registry else []))
+        # commands that change the registry run under its lock, and can wait for the
+        # server to reload it
+        changes_registry = uses_registry and name not in ("list", "show")
+        if changes_registry:
+            p.add_argument("--wait", action="store_true",
+                           help="after the change, wait until the server's next registry check is due "
+                                "(CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL from the server configuration "
+                                "this tool sees, plus a margin), so a following request sees it")
+        p.set_defaults(func=locked(func) if changes_registry else func)
+        return p
+
+    def client_options(p, *, adding: bool):
+        """Options client add and client update share; for update every one is optional
+        and changes only that field."""
+        p.add_argument("client_id")
+        p.add_argument("--desc", help="description")
+        p.add_argument("--realm", help="realm (default: derived by the server)")
+        p.add_argument("--grant-types", metavar="GRANT[,GRANT...]",
+                       help=f"allowed grant types: {', '.join(SUPPORTED_GRANT_TYPES)}"
+                            + (" (default: client_credentials, or device_code with --public)" if adding else ""))
+        p.add_argument("--resources", metavar="URN[,URN...]",
+                       help="allowed resources" + (" (default: the server's CREDENZA_LEGACY_DEFAULT_RESOURCE, "
+                                                   f"{DEFAULT_RESOURCE} unless configured)" if adding else
+                                                   "; default resources follow if they matched before"))
+        p.add_argument("--default-resources", metavar="URN[,URN...]",
+                       help="resources a token gets when the request names none; a subset of the allowed "
+                            "resources" + (" (default: the allowed resources; '' for none)" if adding else ""))
+        p.add_argument("--scopes", metavar="SCOPE[,SCOPE...]",
+                       help="allowed scopes; an empty list means the server does not restrict scopes"
+                            + (" (default: empty)" if adding else
+                               "; default scopes follow if they matched before"))
+        p.add_argument("--default-scopes", metavar="SCOPE[,SCOPE...]",
+                       help="scopes a token gets when the request names none; a subset of the allowed "
+                            "scopes" + (" (default: the allowed scopes; '' for none)" if adding else ""))
+        p.add_argument("--max-session-ttl", type=positive_int, metavar="SECONDS",
+                       help=f"idle TTL (server default {DEFAULT_CLIENT_AUTH_MAX_SESSION_TTL})")
+        p.add_argument("--absolute-lifetime", type=positive_int, metavar="SECONDS",
+                       help="hard cap on a client_credentials token's life; must be >= the idle TTL "
+                            "(default: the server's ceiling, CREDENZA_MAX_ABSOLUTE_SESSION_LIFETIME_SECONDS, "
+                            f"{DEFAULT_ABSOLUTE_LIFETIME} s unless raised)")
+        p.add_argument("--claims", metavar="JSON",
+                       help="additional_claims object" + ("" if adding else ", replacing the current one")
+                            + ', e.g. \'{"roles":["admin"]}\'')
+        flows = p.add_argument_group("grant and consent settings ('' clears a list)")
+        flows.add_argument("--redirect-uris", metavar="URI[,URI...]",
+                           help="allowed redirect URIs (needed for authorization_code)")
+        flows.add_argument("--token-exchange-targets", metavar="URN[,URN...]",
+                           help="resources a token exchange may target (needed for token_exchange)")
+        flows.add_argument("--auth-methods", metavar="METHOD[,METHOD...]",
+                           help="client authentication methods the adapter accepts, e.g. client_secret_basic "
+                                "(default: all the adapter implements)")
+        flows.add_argument("--require-consent", action=argparse.BooleanOptionalAction, default=None,
+                           help="show the consent page for this client's authorization requests")
+        flows.add_argument("--consent-display-name", metavar="TEXT", help="name shown on the consent page")
+        auth = p.add_argument_group("client authentication")
+        auth.add_argument("--public", action="store_true",
+                          help="public client: no adapter and no secret (device or authorization code flows)"
+                               + ("" if adding else "; removes the adapter"))
+        auth.add_argument("--adapter", metavar="NAME",
+                          help=f"authentication adapter, e.g. client_secret, aws_presigned"
+                               + (f" (default: {CLIENT_SECRET_ADAPTER})" if adding else
+                                  "; replaces the adapter block"))
+        auth.add_argument("--adapter-config", metavar="JSON",
+                          help="further adapter settings, e.g. '{\"role_arn\":\"arn:aws:iam::...\"}'; "
+                               "never secrets" + ("" if adding else
+                                                   ". Without --adapter, merged into the current block"))
+        secret_src = auth.add_mutually_exclusive_group()
+        secret_src.add_argument("--secret",
+                                help=f"client secret for the {CLIENT_SECRET_ADAPTER} adapter, visible in shell "
+                                     "history and the process list (default: generate one and print it once)")
+        secret_src.add_argument("--secret-file", metavar="PATH",
+                                help=f"read the {CLIENT_SECRET_ADAPTER} adapter's client secret from this file")
+
+    # --- client: entries in the client registry -------------------------------------
+    clients = group("client", "add, change, inspect and remove clients in the client registry")
+
+    p = action(clients, "add", "register a client", func=cmd_add_client, uses_registry=True,
+               description="Register a client. By default a confidential client_credentials client using "
+                           "the client_secret adapter, with a generated secret printed once.")
+    client_options(p, adding=True)
+    p.add_argument("--disabled", action="store_true", help="register the client disabled")
+
+    p = action(clients, "update", "change a client's settings", func=cmd_update, uses_registry=True,
+               description="Change only the settings given. Use set-field/unset-field for the fields "
+                           "without an option, enable/disable for enabled, and rotate-secret for a secret.")
+    client_options(p, adding=False)
+
+    p = action(clients, "delete", "remove a client", func=cmd_del_client, uses_registry=True)
+    p.add_argument("client_id")
+
+    p = action(clients, "list", "list clients", func=cmd_list, uses_registry=True)
+
+    p = action(clients, "show", "show a client's entry, secrets redacted", func=cmd_show, uses_registry=True)
+    p.add_argument("client_id")
+
+    p = action(clients, "enable", "allow a client to get tokens again", func=cmd_enable, uses_registry=True)
+    p.add_argument("client_id")
+
+    p = action(clients, "disable", "stop a client from getting new tokens", func=cmd_disable, uses_registry=True)
+    p.add_argument("client_id")
+
+    p = action(clients, "rotate-secret", "rotate a client_secret client's secret", func=cmd_secret,
+               uses_registry=True)
+    p.add_argument("client_id")
+    p.add_argument("new_secret", nargs="?", metavar="<new-secret>|random",
+                   help="the new secret, visible in shell history and the process list, or 'random' "
+                        "(the default) to generate and print one")
+    p.add_argument("--secret-file", metavar="PATH", help="read the new secret from this file")
+
+    p = action(clients, "set-field", "set any client field to a JSON value", func=cmd_set_field,
+               uses_registry=True,
+               description="Set one client field the server reads to a JSON value. Validated like every "
+                           f"write. Fields: {', '.join(SETTABLE_FIELDS)}.")
+    p.add_argument("client_id")
+    p.add_argument("field")
+    p.add_argument("json_value", metavar="JSON_VALUE")
+
+    p = action(clients, "unset-field", "remove a client field, so the server default applies",
+               func=cmd_unset_field, uses_registry=True)
+    p.add_argument("client_id")
+    p.add_argument("field")
+
+    p = action(clients, "set-claim", "set one additional_claims key", func=cmd_set_claim, uses_registry=True)
+    p.add_argument("client_id")
+    p.add_argument("key")
+    p.add_argument("json_value", metavar="JSON_VALUE")
+
+    p = action(clients, "unset-claim", "remove one additional_claims key", func=cmd_unset_claim,
+               uses_registry=True)
+    p.add_argument("client_id")
+    p.add_argument("key")
+
+    # --- secret: client secrets outside the registry --------------------------------
+    secrets_group = group("secret", "make client secrets and their hashes, for registries generated at "
+                                    "deploy time")
+
+    p = action(secrets_group, "hash", "print the client_secret_hash for a secret", func=cmd_secret_hash,
+               uses_registry=False)
+    src = p.add_mutually_exclusive_group()
+    src.add_argument("--secret", help="the secret (visible in shell history; default: prompt twice)")
+    src.add_argument("--secret-file", metavar="PATH", help="read the secret from this file")
+
+    p = action(secrets_group, "generate", 'generate a secret; print {"client_secret": ..., '
+                                          '"client_secret_hash": ...}', func=cmd_secret_generate,
+               uses_registry=False)
+
+    # --- token: tokens for a client -----------------------------------------------
+    tokens = group("token", "get tokens for a client")
+
+    p = action(tokens, "mint", "get a token with the client_credentials grant and print it", func=cmd_mint,
+               uses_registry=False,
+               description="POST a client_credentials grant to the token endpoint and print the access "
+                           "token (only) to stdout. Optionally also write it to a deriva-py credential file "
+                           "and/or a Netscape-format cookie file.")
+    p.add_argument("client_id")
+    p.add_argument("hostname", help="host the token is for, e.g. www.example.org or localhost:8443")
+    src = p.add_mutually_exclusive_group()
+    src.add_argument("--secret", help="client secret (visible in shell history; default: prompt)")
+    src.add_argument("--secret-file", metavar="PATH", help="read the client secret from this file")
+    p.add_argument("--token-url", metavar="URL", help="token endpoint (default: https://<hostname>/authn/token)")
+    p.add_argument("--resource", action="append", metavar="URN",
+                   help="resource to bind the token to; repeatable (default: the client's default_resources)")
+    p.add_argument("--scope", action="append", metavar="SCOPE", help="scope to request; repeatable")
+    p.add_argument("--ttl", type=positive_int, metavar="SECONDS",
+                   help="requested token lifetime; the server clamps it")
+    p.add_argument("--deriva-cred", metavar="PATH", help="also write the token into this deriva-py credential file")
+    p.add_argument("--cookie", action="store_true",
+                   help="write the --deriva-cred entry as a cookie instead of a bearer-token")
+    p.add_argument("--cookie-name", metavar="NAME",
+                   help="cookie name for --cookie and --cookiejar; must be the server's (default: worked out "
+                        "as the server does, from CREDENZA_COOKIE_NAME or CREDENZA_ENABLE_LEGACY_API in this "
+                        f"environment, else {DEFAULT_COOKIE_NAME}). Bearer tokens need no cookie name")
+    p.add_argument("--cookiejar", metavar="PATH", help="also write the token into this Netscape-format cookie file")
+
+    return parser
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    restore_logging = configure_logging(args.debug)
+    try:
+        log.debug(f"command: {args.group} {args.action}")
+        return args.func(args)
+    except ManageError as ex:
+        log.error(str(ex))
+        return 1
+    except KeyboardInterrupt:
+        log.error("interrupted")
+        return 130
+    except Exception as ex:
+        # with --debug, the traceback; without, one line and a pointer to --debug
+        log.error(f"unexpected error: {type(ex).__name__}: {ex}"
+                  + ("" if args.debug else " (rerun with --debug for details)"),
+                  exc_info=args.debug)
+        return 1
+    finally:
+        restore_logging()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

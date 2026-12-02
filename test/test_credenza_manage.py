@@ -1,0 +1,1469 @@
+#
+# Copyright 2026 University of Southern California
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+"""credenza-manage (credenza.manage): registry commands and mint (ADR-0010 Sections 3.2-3.4)."""
+import base64
+import http.cookiejar
+import json
+import os
+import stat
+import sys
+import time
+from pathlib import Path
+from urllib.parse import parse_qs
+
+import pytest
+import requests
+
+import credenza.env_config as env_config
+import credenza.manage as manage_module
+import credenza.rest.token as token_mod
+from credenza.api.auth.client.client_registry import load_client_registry
+from credenza.api.common.crypto import register_default_hashers, verify_secret_candidate
+RESOURCE = "urn:deriva:rest:service:all"
+
+
+@pytest.fixture
+def manage():
+    """The credenza.manage module; tests patch its attributes through monkeypatch."""
+    return manage_module
+
+
+@pytest.fixture
+def registry(tmp_path, monkeypatch):
+    # The server settings the CLI reads, as the server does, from the environment and
+    # credenza.env; tests set them explicitly. No credenza.env is read: the repository's
+    # own config/credenza.env (relative to the test run's directory) would leak in.
+    for name in ("CREDENZA_CLIENT_REGISTRY_FILE", "CREDENZA_MAX_ABSOLUTE_SESSION_LIFETIME_SECONDS",
+                 "CREDENZA_COOKIE_NAME", "CREDENZA_ENABLE_LEGACY_API", "CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL",
+                 "CREDENZA_LEGACY_DEFAULT_RESOURCE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(env_config, "dotenv_locations", lambda: [])
+    return tmp_path / "client_registry.json"
+
+
+@pytest.fixture
+def run(manage, registry, capsys, monkeypatch):
+    """Run a command against the test registry; return (exit code, stdout, stderr).
+
+    bcrypt's cost is lowered to its minimum: hashes stay real bcrypt and verify the
+    same way, without the default cost's quarter second per hash.
+    """
+    gensalt = manage.bcrypt.gensalt
+    monkeypatch.setattr(manage.bcrypt, "gensalt", lambda: gensalt(rounds=4))
+
+    def _run(*argv):
+        code = manage.main(["--registry", str(registry), *argv])
+        out, err = capsys.readouterr()
+        return code, out, err
+    return _run
+
+
+def read(registry):
+    return json.loads(registry.read_text(encoding="utf-8"))
+
+
+def verifies(secret, entry):
+    register_default_hashers()
+    return verify_secret_candidate(secret, stored_hash=entry["adapter"]["client_secret_hash"])
+
+
+# --- add-client -------------------------------------------------------------
+
+def test_add_client_creates_registry_and_prints_secret_once(run, registry):
+    code, out, err = run("client", "add", "test-admin", "--claims", '{"roles":["admin"]}')
+    assert code == 0
+    secret = out.strip()
+    assert secret and "\n" not in secret
+    assert "created new client registry" in err and "added client test-admin" in err
+
+    doc = read(registry)
+    entry = doc["clients"]["test-admin"]
+    assert entry["adapter"]["name"] == "client_secret"
+    assert entry["adapter"]["client_secret_hash"].startswith("bcrypt:")
+    assert secret not in registry.read_text(encoding="utf-8")
+    assert verifies(secret, entry)
+    assert entry["allowed_grant_types"] == ["client_credentials"]
+    assert entry["allowed_resources"] == [RESOURCE] and entry["default_resources"] == [RESOURCE]
+    assert entry["allowed_scopes"] == [] and entry["default_scopes"] == []
+    assert entry["additional_claims"] == {"roles": ["admin"]}
+    assert entry["created_at"] == entry["secret_rotated_at"]
+    assert entry["created_at"].endswith("Z")
+    assert "max_session_ttl_seconds" not in entry and "absolute_session_lifetime_seconds" not in entry
+
+    record = load_client_registry(str(registry)).clients["test-admin"]
+    assert record.additional_claims == {"roles": ["admin"]}
+
+
+def test_add_client_with_supplied_secret_prints_nothing(run, registry):
+    code, out, _ = run("client", "add", "svc", "--secret", "given-secret")
+    assert code == 0 and out == ""
+    assert verifies("given-secret", read(registry)["clients"]["svc"])
+
+
+def test_add_client_options(run, registry):
+    code, _, _ = run("client", "add", "svc", "--desc", "a service", "--resources", "urn:a, urn:b",
+                     "--scopes", "s1,s2", "--max-session-ttl", "600", "--absolute-lifetime", "3600")
+    assert code == 0
+    entry = read(registry)["clients"]["svc"]
+    assert entry["desc"] == "a service"
+    assert entry["allowed_resources"] == ["urn:a", "urn:b"] == entry["default_resources"]
+    assert entry["allowed_scopes"] == ["s1", "s2"] == entry["default_scopes"]
+    assert entry["max_session_ttl_seconds"] == 600
+    assert entry["absolute_session_lifetime_seconds"] == 3600
+
+
+@pytest.mark.parametrize("argv", [
+    ["--absolute-lifetime", "600"],                              # below the 1800 s default idle TTL
+    ["--max-session-ttl", "7200", "--absolute-lifetime", "3600"],
+])
+def test_add_client_refuses_lifetime_below_idle_ttl(run, registry, argv):
+    code, _, err = run("client", "add", "svc", *argv)
+    assert code == 1 and "shorter than the idle TTL" in err
+    assert not registry.exists()
+
+
+def test_add_client_refuses_existing(run, registry):
+    run("client", "add", "svc")
+    before = registry.read_text(encoding="utf-8")
+    code, out, err = run("client", "add", "svc")
+    assert code == 1 and "already exists" in err and out == ""
+    assert registry.read_text(encoding="utf-8") == before
+
+
+@pytest.mark.parametrize("claims", ["not json", '["a list"]'])
+def test_add_client_rejects_bad_claims(run, registry, claims):
+    code, _, err = run("client", "add", "svc", "--claims", claims)
+    assert code == 1 and "--claims" in err
+    assert not registry.exists()
+
+
+# --- validation, atomic write, backup -----------------------------------------
+
+def test_invalid_result_is_refused_and_file_untouched(run, registry):
+    run("client", "add", "svc")
+    before = registry.read_text(encoding="utf-8")
+    # "not a urn" is not a valid resource identifier (ClientRecord validation)
+    code, _, err = run("client", "add", "bad", "--resources", "not a urn")
+    assert code == 1 and "fails registry validation" in err
+    assert registry.read_text(encoding="utf-8") == before
+    assert [p.name for p in registry.parent.iterdir() if p.name.endswith(".tmp")] == []
+
+
+def test_backup_holds_previous_content(run, registry):
+    run("client", "add", "one")
+    first = registry.read_text(encoding="utf-8")
+    run("client", "add", "two")
+    assert Path(str(registry) + ".bak").read_text(encoding="utf-8") == first
+
+
+def test_hand_edited_entries_and_unknown_keys_survive(run, registry):
+    hand = {
+        "version": "0.1",
+        "custom_top_level": {"keep": True},
+        "clients": {
+            "hand-made": {
+                "desc": "edited by hand",
+                "public": True,
+                "allowed_grant_types": ["device_code"],
+                "allowed_resources": ["urn:x"],
+                "operator_note": "not a field the server knows",
+            }
+        },
+    }
+    registry.write_text(json.dumps(hand), encoding="utf-8")
+    assert run("client", "add", "svc")[0] == 0
+    doc = read(registry)
+    assert doc["version"] == "0.1"
+    assert doc["custom_top_level"] == {"keep": True}
+    assert doc["clients"]["hand-made"] == hand["clients"]["hand-made"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+def test_mode_preserved(run, registry):
+    run("client", "add", "one")
+    os.chmod(registry, 0o640)
+    run("client", "add", "two")
+    assert stat.S_IMODE(os.stat(registry).st_mode) == 0o640
+
+
+def test_missing_registry_is_an_error_except_for_add(run, registry):
+    for argv in (["client", "list"], ["client", "show", "x"], ["client", "delete", "x"],
+                 ["client", "disable", "x"], ["client", "rotate-secret", "x"]):
+        code, _, err = run(*argv)
+        assert code == 1 and "not found" in err
+    assert not registry.exists()
+
+
+def test_registry_from_environment(manage, registry, monkeypatch, capsys):
+    monkeypatch.setenv("CREDENZA_CLIENT_REGISTRY_FILE", str(registry))
+    assert manage.main(["client", "add", "svc"]) == 0
+    capsys.readouterr()
+    assert "svc" in read(registry)["clients"]
+
+
+def test_options_after_the_action(manage, registry, capsys):
+    """--registry and --debug work after the action as well as before the group."""
+    assert manage.main(["client", "add", "svc", "--registry", str(registry), "--debug"]) == 0
+    err = capsys.readouterr().err
+    assert " DEBUG credenza.manage: " in err and "(from --registry)" in err
+    assert "svc" in read(registry)["clients"]
+    # given up front, an action that does not repeat them keeps them
+    assert manage.main(["--registry", str(registry), "--debug", "client", "list"]) == 0
+    captured = capsys.readouterr()
+    assert "svc" in captured.out and " DEBUG credenza.manage: " in captured.err
+
+
+def test_group_without_action_is_a_usage_error(manage, capsys):
+    for argv in (["client"], ["token"], ["secret"], []):
+        with pytest.raises(SystemExit) as exc:
+            manage.main(argv)
+        assert exc.value.code == 2
+    capsys.readouterr()
+
+
+def test_token_and_secret_groups_take_no_registry(manage, capsys):
+    with pytest.raises(SystemExit):
+        manage.main(["secret", "generate", "--registry", "x.json"])
+    assert "unrecognized arguments: --registry" in capsys.readouterr().err
+
+
+# --- client delete, enable, disable ----------------------------------------------
+
+def test_del_client(run, registry):
+    run("client", "add", "one")
+    run("client", "add", "two")
+    assert run("client", "delete", "one")[0] == 0
+    assert list(read(registry)["clients"]) == ["two"]
+
+
+def test_unknown_client_is_an_error(run, registry):
+    run("client", "add", "one")
+    for argv in (["client", "delete", "x"], ["client", "enable", "x"], ["client", "disable", "x"], ["client", "show", "x"],
+                 ["client", "rotate-secret", "x"], ["client", "set-claim", "x", "k", "1"], ["client", "unset-claim", "x", "k"]):
+        code, _, err = run(*argv)
+        assert code == 1 and "no such client: x" in err
+
+
+def test_disable_and_enable(run, registry):
+    run("client", "add", "svc")
+    assert run("client", "disable", "svc")[0] == 0
+    assert read(registry)["clients"]["svc"]["enabled"] is False
+    assert load_client_registry(str(registry)).clients["svc"].enabled is False
+
+    code, _, err = run("client", "disable", "svc")
+    assert code == 0 and "already disabled" in err
+
+    assert run("client", "enable", "svc")[0] == 0
+    assert "enabled" not in read(registry)["clients"]["svc"]
+    assert load_client_registry(str(registry)).clients["svc"].enabled is True
+
+
+# --- claims -------------------------------------------------------------------
+
+def test_set_and_unset_claim(run, registry):
+    run("client", "add", "svc")
+    assert run("client", "set-claim", "svc", "roles", '["admin","curator"]')[0] == 0
+    assert run("client", "set-claim", "svc", "groups", '["g1"]')[0] == 0
+    assert read(registry)["clients"]["svc"]["additional_claims"] == {
+        "roles": ["admin", "curator"], "groups": ["g1"]}
+
+    assert run("client", "unset-claim", "svc", "roles")[0] == 0
+    assert read(registry)["clients"]["svc"]["additional_claims"] == {"groups": ["g1"]}
+    assert run("client", "unset-claim", "svc", "groups")[0] == 0
+    assert "additional_claims" not in read(registry)["clients"]["svc"]
+
+    code, _, err = run("client", "unset-claim", "svc", "groups")
+    assert code == 0 and "not set" in err
+
+
+def test_set_claim_rejects_bad_json(run, registry):
+    run("client", "add", "svc")
+    code, _, err = run("client", "set-claim", "svc", "roles", "[admin]")
+    assert code == 1 and "not valid JSON" in err
+
+
+# --- secret -------------------------------------------------------------------
+
+def test_secret_rotation_generated(run, registry):
+    _, old, _ = run("client", "add", "svc")
+    before = read(registry)["clients"]["svc"]
+    code, out, _ = run("client", "rotate-secret", "svc")
+    assert code == 0
+    new = out.strip()
+    after = read(registry)["clients"]["svc"]
+    assert new and new != old.strip()
+    assert verifies(new, after) and not verifies(old.strip(), after)
+    assert after["secret_rotated_at"] >= before["secret_rotated_at"]
+    assert after["created_at"] == before["created_at"]
+
+    code, out, _ = run("client", "rotate-secret", "svc", "random")
+    assert code == 0 and out.strip() and out.strip() != new
+
+
+def test_secret_rotation_given_value_prints_nothing(run, registry):
+    run("client", "add", "svc")
+    code, out, _ = run("client", "rotate-secret", "svc", "chosen")
+    assert code == 0 and out == ""
+    assert verifies("chosen", read(registry)["clients"]["svc"])
+
+
+def test_secret_rotation_replaces_plaintext_secret(run, registry):
+    registry.write_text(json.dumps({"version": "1", "clients": {"legacy": {
+        "adapter": {"name": "client_secret", "client_secret": "plain-text", "client_secret_hash_scheme": "plain"},
+        "allowed_grant_types": ["client_credentials"],
+    }}}), encoding="utf-8")
+    code, out, _ = run("client", "rotate-secret", "legacy")
+    assert code == 0
+    adapter = read(registry)["clients"]["legacy"]["adapter"]
+    assert "client_secret" not in adapter and "client_secret_hash_scheme" not in adapter
+    assert verifies(out.strip(), read(registry)["clients"]["legacy"])
+
+
+def test_secret_refuses_non_secret_client(run, registry):
+    registry.write_text(json.dumps({"version": "1", "clients": {"pub": {
+        "public": True, "allowed_grant_types": ["device_code"]}}}), encoding="utf-8")
+    code, _, err = run("client", "rotate-secret", "pub")
+    assert code == 1 and "does not use the client_secret adapter" in err
+
+
+# --- list, show -----------------------------------------------------------------
+
+def test_list(run, registry):
+    run("client", "add", "alpha", "--claims", '{"roles":["admin"],"groups":[]}', "--max-session-ttl", "600")
+    run("client", "add", "beta")
+    run("client", "disable", "beta")
+    run("client", "add", "gamma", "--public")
+    code, out, _ = run("client", "list")
+    assert code == 0
+    lines = out.splitlines()
+    assert lines[0].split() == ["client_id", "kind", "auth", "enabled", "realm", "created_at",
+                                "secret_rotated_at", "idle_ttl", "absolute_lifetime", "claims"]
+    alpha = lines[1].split()
+    assert alpha[:5] == ["alpha", "-", "client_secret", "yes", "-"]
+    assert alpha[7:] == ["600", "-", "groups,roles"]
+    beta = lines[2].split()
+    assert beta[0] == "beta" and beta[3] == "no" and beta[9] == "-"
+    gamma = lines[3].split()
+    assert gamma[2] == "public" and gamma[6] == "-"  # no secret, so no secret_rotated_at
+
+
+def test_show_redacts_secrets(run, registry):
+    _, secret, _ = run("client", "add", "svc", "--claims", '{"roles":["admin"]}')
+    code, out, _ = run("client", "show", "svc")
+    assert code == 0
+    shown = json.loads(out)["svc"]
+    assert shown["adapter"]["client_secret_hash"] == "<hash present>"
+    assert shown["additional_claims"] == {"roles": ["admin"]}
+    assert "bcrypt" not in out and secret.strip() not in out
+
+
+def test_show_flags_plaintext_secret(run, registry):
+    registry.write_text(json.dumps({"version": "1", "clients": {"legacy": {
+        "adapter": {"name": "client_secret", "client_secret": "plain-text"}}}}), encoding="utf-8")
+    code, out, _ = run("client", "show", "legacy")
+    assert code == 0 and "plain-text" not in out
+    assert json.loads(out)["legacy"]["adapter"]["client_secret"] == "<plaintext secret present>"
+
+
+# --- the server loads what the CLI writes -----------------------------------------
+
+def test_server_loads_every_file_written(run, registry):
+    run("client", "add", "a", "--claims", '{"roles":["admin"]}')
+    run("client", "add", "b", "--resources", "urn:x,urn:y", "--scopes", "s")
+    run("client", "set-claim", "b", "groups", '["g"]')
+    run("client", "disable", "a")
+    run("client", "rotate-secret", "b")
+    loaded = load_client_registry(str(registry), missing_ok=False)
+    assert set(loaded.clients) == {"a", "b"}
+    assert loaded.clients["b"].additional_claims == {"groups": ["g"]}
+
+
+# --- client types, grants, adapters ------------------------------------------------
+
+def test_add_public_device_client(run, registry):
+    code, out, _ = run("client", "add", "cli-app", "--public", "--desc", "a CLI", "--default-resources", "",
+                       "--max-session-ttl", "7200")
+    assert code == 0 and out == ""  # no secret
+    entry = read(registry)["clients"]["cli-app"]
+    assert entry["public"] is True and "adapter" not in entry
+    assert entry["allowed_grant_types"] == ["device_code"]
+    assert entry["allowed_resources"] == [RESOURCE] and entry["default_resources"] == []
+    assert "secret_rotated_at" not in entry
+    record = load_client_registry(str(registry)).clients["cli-app"]
+    assert record.public and record.adapter_instance is None
+
+
+@pytest.mark.parametrize("argv", [
+    ["--public", "--adapter", "client_secret"],
+    ["--public", "--secret", "s"],
+    ["--public", "--adapter-config", "{}"],
+    ["--public", "--secret-file", "s.txt"],
+    ["--public", "--grant-types", "client_credentials"],
+])
+def test_add_public_client_refusals(run, registry, argv):
+    code, _, err = run("client", "add", "cli-app", *argv)
+    assert code == 1 and "public" in err
+    assert not registry.exists()
+
+
+def test_public_token_exchange_allowed_with_warning(run, registry):
+    """The server lets a public client exchange tokens without authenticating it; the CLI
+    allows that but says what it means."""
+    code, _, err = run("client", "add", "cli-app", "--public", "--grant-types", "device_code,token_exchange",
+                       "--token-exchange-targets", RESOURCE)
+    assert code == 0
+    assert "warning: a public client's token exchanges are not authenticated" in err
+
+
+def test_grant_types_aliases_and_urns(run, registry):
+    run("client", "add", "svc", "--grant-types",
+        "client_credentials, urn:ietf:params:oauth:grant-type:token-exchange,device_code,device_code")
+    assert read(registry)["clients"]["svc"]["allowed_grant_types"] == [
+        "client_credentials", "token_exchange", "device_code"]
+
+
+@pytest.mark.parametrize("value", ["password", "refresh_token", "bogus", ""])
+def test_grant_types_refused(run, registry, value):
+    code, _, err = run("client", "add", "svc", "--grant-types", value)
+    assert code == 1 and ("unsupported grant type" in err or "at least one grant type" in err)
+
+
+def test_add_aws_presigned_client(run, registry):
+    code, out, _ = run("client", "add", "etl", "--adapter", "aws_presigned",
+                       "--adapter-config", '{"role_arn": "arn:aws:iam::123456789012:role/etl"}',
+                       "--max-session-ttl", "7200", "--absolute-lifetime", "86400")
+    assert code == 0 and out == ""
+    entry = read(registry)["clients"]["etl"]
+    assert entry["adapter"] == {"name": "aws_presigned", "role_arn": "arn:aws:iam::123456789012:role/etl"}
+    assert "secret_rotated_at" not in entry
+    assert load_client_registry(str(registry)).clients["etl"].adapter_config is not None
+
+
+@pytest.mark.parametrize("argv, message", [
+    (["--adapter", "nope"], "unknown adapter"),
+    (["--adapter", "aws_presigned", "--adapter-config", '{"role_arn": "r"}', "--secret", "s"], "--secret applies"),
+    (["--adapter-config", '{"client_secret": "plain"}'], "must not carry secrets"),
+    (["--adapter-config", '{"name": "x"}'], "use --adapter"),
+    (["--adapter-config", "[1]"], "JSON object"),
+    (["--adapter", "aws_presigned"], "fails registry validation"),  # role_arn required
+])
+def test_adapter_refusals(run, registry, argv, message):
+    code, _, err = run("client", "add", "svc", *argv)
+    assert code == 1 and message in err
+
+
+def test_secret_refuses_aws_client(run, registry):
+    run("client", "add", "etl", "--adapter", "aws_presigned", "--adapter-config", '{"role_arn": "r"}')
+    code, _, err = run("client", "rotate-secret", "etl")
+    assert code == 1 and "does not use the client_secret adapter" in err
+
+
+def test_defaults_set_apart(run, registry):
+    run("client", "add", "svc", "--resources", "urn:a,urn:b", "--default-resources", "urn:a",
+        "--scopes", "s1,s2", "--default-scopes", "")
+    entry = read(registry)["clients"]["svc"]
+    assert entry["allowed_resources"] == ["urn:a", "urn:b"] and entry["default_resources"] == ["urn:a"]
+    assert entry["allowed_scopes"] == ["s1", "s2"] and entry["default_scopes"] == []
+
+    code, _, err = run("client", "add", "bad", "--resources", "urn:a", "--default-resources", "urn:z")
+    assert code == 1 and "fails registry validation" in err
+
+
+def test_add_disabled(run, registry):
+    run("client", "add", "svc", "--disabled")
+    assert read(registry)["clients"]["svc"]["enabled"] is False
+
+
+def test_lifetimes_against_server_ceiling(run, registry, monkeypatch):
+    monkeypatch.delenv("CREDENZA_MAX_ABSOLUTE_SESSION_LIFETIME_SECONDS", raising=False)
+
+    # absolute lifetime above the ceiling: a warning; the idle TTL the server will cut: a note
+    code, _, err = run("client", "add", "svc", "--max-session-ttl", "88200", "--absolute-lifetime", "88200")
+    assert code == 0
+    assert "credenza-manage: warning: absolute lifetime 88200 s is above the server's ceiling (86400 s" in err
+    assert "note: idle TTL 88200 s is longer than the absolute lifetime the server will apply (86400 s" in err
+
+    # idle TTL above the ceiling with no absolute lifetime set: accepted, with the note only
+    code, _, err = run("client", "add", "svc2", "--max-session-ttl", "90000")
+    assert code == 0 and ": warning:" not in err and "note: idle TTL 90000 s" in err
+
+    code, _, err = run("client", "add", "svc3", "--max-session-ttl", "3600", "--absolute-lifetime", "86400")
+    assert code == 0 and ": warning:" not in err and "note:" not in err
+
+    # a ceiling raised on the server, and set in this environment, silences both
+    monkeypatch.setenv("CREDENZA_MAX_ABSOLUTE_SESSION_LIFETIME_SECONDS", "100000")
+    code, _, err = run("client", "add", "svc4", "--max-session-ttl", "88200", "--absolute-lifetime", "88200")
+    assert code == 0 and ": warning:" not in err and "note:" not in err
+    code, _, err = run("client", "add", "svc5", "--absolute-lifetime", "200000")
+    assert code == 0 and "ceiling (100000 s, CREDENZA_MAX_ABSOLUTE_SESSION_LIFETIME_SECONDS)" in err
+
+    monkeypatch.setenv("CREDENZA_MAX_ABSOLUTE_SESSION_LIFETIME_SECONDS", "lots")
+    code, _, err = run("client", "add", "svc6")
+    assert code == 0 and "ignoring CREDENZA_MAX_ABSOLUTE_SESSION_LIFETIME_SECONDS='lots'" in err
+
+
+# --- update ---------------------------------------------------------------------------
+
+def test_update_changes_only_given_fields(run, registry):
+    _, secret, _ = run("client", "add", "svc", "--desc", "old", "--claims", '{"roles":["a"]}')
+    before = read(registry)["clients"]["svc"]
+    code, out, _ = run("client", "update", "svc", "--desc", "new", "--max-session-ttl", "600", "--grant-types",
+                       "client_credentials,token_exchange")
+    assert code == 0 and out == ""
+    after = read(registry)["clients"]["svc"]
+    assert after["desc"] == "new" and after["max_session_ttl_seconds"] == 600
+    assert after["allowed_grant_types"] == ["client_credentials", "token_exchange"]
+    for key in ("adapter", "allowed_resources", "default_resources", "additional_claims",
+                "created_at", "secret_rotated_at"):
+        assert after[key] == before[key]
+    assert verifies(secret.strip(), after)
+
+
+def test_update_defaults_follow_only_when_they_matched(run, registry):
+    run("client", "add", "same", "--resources", "urn:a", "--scopes", "s1")
+    run("client", "update", "same", "--resources", "urn:a,urn:b", "--scopes", "s1,s2")
+    entry = read(registry)["clients"]["same"]
+    assert entry["default_resources"] == ["urn:a", "urn:b"] and entry["default_scopes"] == ["s1", "s2"]
+
+    run("client", "add", "apart", "--resources", "urn:a,urn:b", "--default-resources", "urn:a")
+    run("client", "update", "apart", "--resources", "urn:a,urn:b,urn:c")
+    assert read(registry)["clients"]["apart"]["default_resources"] == ["urn:a"]
+    code, _, err = run("client", "update", "apart", "--resources", "urn:b")  # urn:a no longer allowed
+    assert code == 1 and "fails registry validation" in err
+    assert run("client", "update", "apart", "--resources", "urn:b", "--default-resources", "urn:b")[0] == 0
+
+
+def test_update_claims_replace(run, registry):
+    run("client", "add", "svc", "--claims", '{"roles":["a"],"groups":["g"]}')
+    run("client", "update", "svc", "--claims", '{"roles":["b"]}')
+    assert read(registry)["clients"]["svc"]["additional_claims"] == {"roles": ["b"]}
+
+
+def test_update_refusals(run, registry):
+    run("client", "add", "svc")
+    for argv, message in (
+        ([], "nothing to update"),
+        (["--secret", "s"], "use client rotate-secret"),
+        (["--public", "--adapter", "client_secret"], "public"),
+        (["--absolute-lifetime", "600"], "shorter than the idle TTL"),
+        (["--grant-types", "bogus"], "unsupported grant type"),
+    ):
+        code, _, err = run("client", "update", "svc", *argv)
+        assert code == 1 and message in err, (argv, err)
+    code, _, err = run("client", "update", "nope", "--desc", "x")
+    assert code == 1 and "no such client" in err
+
+
+def test_update_switch_to_public_and_back(run, registry):
+    run("client", "add", "svc", "--grant-types", "client_credentials,device_code")
+    code, _, err = run("client", "update", "svc", "--public")
+    assert code == 1 and "cannot use client_credentials" in err
+    assert run("client", "update", "svc", "--public", "--grant-types", "device_code")[0] == 0
+    entry = read(registry)["clients"]["svc"]
+    assert entry["public"] is True and "adapter" not in entry and "secret_rotated_at" not in entry
+
+    code, out, _ = run("client", "update", "svc", "--adapter", "client_secret", "--grant-types", "client_credentials")
+    assert code == 0
+    entry = read(registry)["clients"]["svc"]
+    assert "public" not in entry and verifies(out.strip(), entry) and "secret_rotated_at" in entry
+
+
+def test_update_adapter_config_merges(run, registry):
+    run("client", "add", "etl", "--adapter", "aws_presigned", "--adapter-config", '{"role_arn": "r1"}')
+    run("client", "update", "etl", "--adapter-config", '{"role_arn": "r2", "request_attempts": 5}')
+    assert read(registry)["clients"]["etl"]["adapter"] == {
+        "name": "aws_presigned", "role_arn": "r2", "request_attempts": 5}
+    code, _, err = run("client", "update", "etl", "--adapter-config", '{"client_secret_hash": "x"}')
+    assert code == 1 and "must not carry secrets" in err
+
+    run("client", "add", "pub", "--public")
+    code, _, err = run("client", "update", "pub", "--adapter-config", '{"role_arn": "r"}')
+    assert code == 1 and "no adapter to configure" in err
+
+
+# --- set-field, unset-field ----------------------------------------------------------
+
+def test_set_and_unset_field(run, registry):
+    run("client", "add", "svc")
+    assert run("client", "set-field", "svc", "require_consent", "true")[0] == 0
+    assert run("client", "set-field", "svc", "allowed_auth_methods", '["client_secret_basic"]')[0] == 0
+    entry = read(registry)["clients"]["svc"]
+    assert entry["require_consent"] is True and entry["allowed_auth_methods"] == ["client_secret_basic"]
+    assert run("client", "unset-field", "svc", "require_consent")[0] == 0
+    assert "require_consent" not in read(registry)["clients"]["svc"]
+    code, _, err = run("client", "unset-field", "svc", "require_consent")
+    assert code == 0 and "not set" in err
+
+
+@pytest.mark.parametrize("field, value, message", [
+    ("adapter", '{"name": "client_secret", "client_secret": "x"}', "update --adapter"),
+    ("created_at", '"2020-01-01T00:00:00Z"', "maintained by credenza-manage"),
+    ("max_session_tll_seconds", "60", "unknown client field"),
+    ("allowed_grant_types", '["password"]', "unsupported grant type"),
+    ("allowed_grant_types", '"client_credentials"', "must be a JSON list"),
+    ("absolute_session_lifetime_seconds", "60", "shorter than the idle TTL"),
+    ("max_session_ttl_seconds", '"600"', "positive integer"),
+    ("public", "true", "client update --public"),
+    ("enabled", '"false"', "must be a JSON boolean"),
+    ("require_consent", "1", "must be a JSON boolean"),
+    ("allowed_scopes", '"read"', "must be a JSON list of strings"),
+    ("allowed_claims", '["roles", 1]', "must be a JSON list of strings"),
+    ("allowed_redirect_uris", '"https://a/cb"', "must be a JSON list of strings"),
+    ("additional_claims", "[1, 2]", "must be a JSON object"),
+    ("consent_labels", '["x"]', "must be a JSON object of strings"),
+    ("consent_labels", '{"urn:x": 1}', "must be a JSON object of strings"),
+    ("desc", "42", "must be a JSON string"),
+    ("max_session_ttl_seconds", "true", "must be a JSON positive integer"),
+    ("allowed_resources", "[]", "needs at least one allowed resource"),
+    ("allowed_resources", '["urn:x"]', "fails registry validation"),  # defaults no longer a subset
+])
+def test_set_field_refusals(run, registry, field, value, message):
+    run("client", "add", "svc")
+    before = registry.read_text(encoding="utf-8")
+    code, _, err = run("client", "set-field", "svc", field, value)
+    assert code == 1 and message in err, err
+    assert registry.read_text(encoding="utf-8") == before
+
+
+def test_unset_field_checks(run, registry, monkeypatch):
+    monkeypatch.delenv("CREDENZA_MAX_ABSOLUTE_SESSION_LIFETIME_SECONDS", raising=False)
+    run("client", "add", "svc", "--max-session-ttl", "90000", "--absolute-lifetime", "90000")
+    # without an absolute lifetime the server applies its ceiling and shortens the idle TTL
+    code, _, err = run("client", "unset-field", "svc", "absolute_session_lifetime_seconds")
+    assert code == 0 and "note: idle TTL 90000 s" in err
+    code, _, err = run("client", "set-field", "svc", "absolute_session_lifetime_seconds", "3600")
+    assert code == 1 and "shorter than the idle TTL" in err
+    code, _, err = run("client", "unset-field", "svc", "adapter")
+    assert code == 1 and "update --adapter" in err
+
+
+# --- secret hash, secret generate ------------------------------------------------------
+
+def test_secret_hash_and_generate(run, manage, monkeypatch, tmp_path):
+    code, out, _ = run("secret", "hash", "--secret", "given")
+    assert code == 0 and out.startswith("bcrypt:")
+    assert verifies("given", {"adapter": {"client_secret_hash": out.strip()}})
+
+    secret_file = tmp_path / "s"
+    secret_file.write_text("from-file\n")
+    _, out, _ = run("secret", "hash", "--secret-file", str(secret_file))
+    assert verifies("from-file", {"adapter": {"client_secret_hash": out.strip()}})
+
+    _, out, _ = run("secret", "generate")
+    pair = json.loads(out)
+    assert verifies(pair["client_secret"], {"adapter": {"client_secret_hash": pair["client_secret_hash"]}})
+
+    answers = iter(["typed", "typed"])
+    monkeypatch.setattr(manage.getpass, "getpass", lambda prompt: next(answers))
+    _, out, _ = run("secret", "hash")
+    assert verifies("typed", {"adapter": {"client_secret_hash": out.strip()}})
+
+    answers = iter(["one", "two"])
+    code, out, err = run("secret", "hash")
+    assert code == 1 and out == "" and "differ" in err
+
+
+# --- parity with a registry written by hand ------------------------------------------
+
+def test_cli_reproduces_hand_written_registry(run, registry, tmp_path):
+    """The CLI can build each kind of client found in a deployed, hand-written registry."""
+    hand = {"version": "0.1", "clients": {
+        "cli-app": {
+            "desc": "Python CLI/API", "enabled": True, "public": True,
+            "allowed_grant_types": ["device_code"],
+            "allowed_resources": [RESOURCE],
+            "max_session_ttl_seconds": 7200,
+        },
+        "svc-prod": {
+            "desc": "Production service", "enabled": False,
+            "adapter": {"name": "client_secret", "client_secret": "prod-secret"},
+            "allowed_grant_types": ["client_credentials"],
+            "allowed_resources": [RESOURCE],
+            "allowed_scopes": ["svc-read"], "default_scopes": ["svc-read"],
+            "max_session_ttl_seconds": 88200, "absolute_session_lifetime_seconds": 88200,
+            "additional_claims": {"name": "Production Service Account",
+                                  "claims": [{"id": "svc-role", "display_name": "Service role"}]},
+        },
+        "etl-ingest": {
+            "desc": "Containerized ETL (role-based)", "enabled": True,
+            "adapter": {"name": "aws_presigned", "role_arn": "arn:aws:iam::123456789012:role/etl"},
+            "allowed_grant_types": ["client_credentials"],
+            "allowed_resources": [RESOURCE],
+            "allowed_scopes": ["etl-ingest"], "default_scopes": ["etl-ingest"],
+            "max_session_ttl_seconds": 7200, "absolute_session_lifetime_seconds": 86400,
+            "additional_claims": {"name": "Ingest Service Account",
+                                  "claims": [{"id": "ingest", "display_name": "Ingest role"},
+                                             {"id": "admins", "display_name": "Admin role"}]},
+        },
+    }}
+    hand_path = tmp_path / "hand.json"
+    hand_path.write_text(json.dumps(hand))
+
+    c = hand["clients"]
+    assert run("client", "add", "cli-app", "--public", "--desc", c["cli-app"]["desc"],
+               "--default-resources", "", "--max-session-ttl", "7200")[0] == 0
+    # The hand-written entries set no default_resources (a token request must then name
+    # its resource, or get 403); add-client defaults them to the allowed resources
+    # unless told otherwise.
+    assert run("client", "add", "svc-prod", "--desc", c["svc-prod"]["desc"], "--disabled",
+               "--secret", "prod-secret", "--scopes", "svc-read", "--default-resources", "",
+               "--max-session-ttl", "88200", "--absolute-lifetime", "88200",
+               "--claims", json.dumps(c["svc-prod"]["additional_claims"]))[0] == 0
+    assert run("client", "add", "etl-ingest", "--desc", c["etl-ingest"]["desc"],
+               "--adapter", "aws_presigned",
+               "--adapter-config", json.dumps({"role_arn": c["etl-ingest"]["adapter"]["role_arn"]}),
+               "--scopes", "etl-ingest", "--default-resources", "",
+               "--max-session-ttl", "7200", "--absolute-lifetime", "86400",
+               "--claims", json.dumps(c["etl-ingest"]["additional_claims"]))[0] == 0
+
+    register_default_hashers()
+    expected = load_client_registry(str(hand_path)).clients
+    actual = load_client_registry(str(registry)).clients
+    assert set(actual) == set(expected)
+    compared = ("desc", "enabled", "public", "allowed_grant_types", "allowed_resources", "default_resources",
+                "allowed_scopes", "default_scopes", "max_session_ttl_seconds",
+                "absolute_session_lifetime_seconds", "additional_claims", "adapter_class")
+    for client_id in expected:
+        for field in compared:
+            assert getattr(actual[client_id], field) == getattr(expected[client_id], field), (client_id, field)
+    # the secret client authenticates with the same secret, stored hashed instead of in plaintext
+    stored = read(registry)["clients"]["svc-prod"]["adapter"]
+    assert "client_secret" not in stored and verifies("prod-secret", {"adapter": stored})
+    etl_adapter = actual["etl-ingest"].adapter_config
+    assert etl_adapter is not None
+    assert etl_adapter.config_dict["role_arn"] == "arn:aws:iam::123456789012:role/etl"
+
+
+COMPARED_FIELDS = (
+    "desc", "enabled", "public", "allowed_grant_types", "allowed_auth_methods",
+    "allowed_resources", "default_resources", "allowed_scopes", "default_scopes",
+    "allowed_redirect_uris", "allowed_token_exchange_targets",
+    "max_session_ttl_seconds", "absolute_session_lifetime_seconds", "additional_claims",
+    "require_consent", "consent_display_name", "consent_labels", "adapter_class",
+)
+
+
+def test_cli_reproduces_shipped_sample_registry(run, registry):
+    """Every client in config/client_registry_sample.json can be built with the CLI."""
+    sample_path = Path(__file__).resolve().parent.parent / "config" / "client_registry_sample.json"
+    sample = json.loads(sample_path.read_text(encoding="utf-8"))["clients"]
+
+    mcp = sample["deriva-mcp"]
+    chatbot = sample["deriva-chatbot"]
+    etl = sample["aws-deriva-etl-test-ec2"]
+    steps = [
+        ["client", "add", "deriva-py", "--public", "--desc", sample["deriva-py"]["desc"], "--default-resources", ""],
+        ["client", "add", "deriva-mcp", "--desc", mcp["desc"], "--secret", "mcp-secret",
+         "--grant-types", "authorization_code,client_credentials,token_exchange",
+         "--auth-methods", "client_secret_basic,client_secret_post",
+         "--redirect-uris", ",".join(mcp["allowed_redirect_uris"]),
+         "--scopes", ",".join(mcp["allowed_scopes"]), "--default-scopes", "",
+         "--token-exchange-targets", ",".join(mcp["allowed_token_exchange_targets"]),
+         "--resources", ",".join(mcp["allowed_resources"]), "--default-resources", "",
+         "--max-session-ttl", "28800", "--claims", json.dumps(mcp["additional_claims"]),
+         "--require-consent", "--consent-display-name", mcp["consent_display_name"]],
+        ["client", "set-field", "deriva-mcp", "consent_labels", json.dumps(mcp["consent_labels"])],
+        ["client", "add", "deriva-chatbot", "--public", "--desc", chatbot["desc"],
+         "--grant-types", "authorization_code",
+         "--redirect-uris", ",".join(chatbot["allowed_redirect_uris"]),
+         "--resources", ",".join(chatbot["allowed_resources"]), "--default-resources", "",
+         "--scopes", ",".join(chatbot["allowed_scopes"]), "--default-scopes", "",
+         "--require-consent", "--consent-display-name", chatbot["consent_display_name"],
+         "--max-session-ttl", "28800"],
+        ["client", "set-field", "deriva-chatbot", "consent_labels", json.dumps(chatbot["consent_labels"])],
+        ["client", "add", "aws-deriva-etl-test-ec2", "--desc", etl["desc"], "--adapter", "aws_presigned",
+         "--adapter-config", json.dumps({"role_arn": etl["adapter"]["role_arn"]}),
+         "--scopes", "aws-deriva-etl-ingest", "--default-resources", "",
+         "--max-session-ttl", "7200", "--absolute-lifetime", "86400",
+         "--claims", json.dumps(etl["additional_claims"])],
+    ]
+    for argv in steps:
+        code, _, err = run(*argv)
+        assert code == 0, (argv[:2], err)
+        assert ": warning:" not in err, (argv[:2], err)
+
+    register_default_hashers()
+    expected = load_client_registry(str(sample_path)).clients
+    actual = load_client_registry(str(registry)).clients
+    assert set(actual) == set(expected)
+    for client_id in expected:
+        for field in COMPARED_FIELDS:
+            assert getattr(actual[client_id], field) == getattr(expected[client_id], field), (client_id, field)
+
+
+def test_flow_options(run, registry):
+    run("client", "add", "web", "--grant-types", "authorization_code,token_exchange",
+        "--redirect-uris", "https://app/cb", "--token-exchange-targets", "urn:x",
+        "--auth-methods", "client_secret_post", "--require-consent", "--consent-display-name", "Web App")
+    entry = read(registry)["clients"]["web"]
+    assert entry["allowed_redirect_uris"] == ["https://app/cb"]
+    assert entry["allowed_token_exchange_targets"] == ["urn:x"]
+    assert entry["allowed_auth_methods"] == ["client_secret_post"]
+    assert entry["require_consent"] is True and entry["consent_display_name"] == "Web App"
+
+    run("client", "update", "web", "--auth-methods", "", "--no-require-consent", "--consent-display-name", "")
+    entry = read(registry)["clients"]["web"]
+    for key in ("allowed_auth_methods", "require_consent", "consent_display_name"):
+        assert key not in entry
+
+
+def test_grant_companion_warnings(run, registry):
+    code, _, err = run("client", "add", "web", "--grant-types", "authorization_code")
+    assert code == 0 and "authorization_code needs allowed_redirect_uris" in err
+    code, _, err = run("client", "add", "ex", "--grant-types", "token_exchange")
+    assert code == 0 and "token_exchange needs allowed_token_exchange_targets" in err
+    code, _, err = run("client", "update", "web", "--redirect-uris", "https://app/cb")
+    assert code == 0 and ": warning:" not in err
+
+
+@pytest.mark.parametrize("argv, message", [
+    (["--auth-methods", "client_secret_jwt"], "does not implement client_secret_jwt"),
+    (["--adapter", "aws_presigned", "--adapter-config", '{"role_arn": "r"}', "--auth-methods",
+      "client_secret_basic"], "does not implement client_secret_basic"),
+    (["--public", "--auth-methods", "client_secret_basic"], "only to a client with an adapter"),
+])
+def test_auth_method_refusals(run, registry, argv, message):
+    code, _, err = run("client", "add", "svc", *argv)
+    assert code == 1 and message in err
+
+
+def test_aws_auth_method_accepted(run, registry):
+    assert run("client", "add", "etl", "--adapter", "aws_presigned", "--adapter-config", '{"role_arn": "r"}',
+               "--auth-methods", "aws_presigned_getcalleridentity")[0] == 0
+
+
+def test_existing_public_client_with_dead_grant_stays_editable(run, registry):
+    """A public client listing client_credentials (as some deployed registries do) can
+    still be edited; the CLI warns, and refuses only when told to set such grants."""
+    registry.write_text(json.dumps({"version": "0.1", "clients": {"cli-app": {
+        "desc": "CLI", "public": True, "allowed_grant_types": ["device_code", "client_credentials"],
+        "allowed_resources": [RESOURCE], "max_session_ttl_seconds": 7200}}}), encoding="utf-8")
+
+    code, _, err = run("client", "update", "cli-app", "--desc", "Python CLI")
+    assert code == 0
+    assert "warning: a public client cannot use client_credentials" in err and "left as it is" in err
+    assert read(registry)["clients"]["cli-app"]["desc"] == "Python CLI"
+
+    code, _, err = run("client", "set-field", "cli-app", "max_session_ttl_seconds", "3600")
+    assert code == 0 and "left as it is" in err
+
+    code, _, err = run("client", "update", "cli-app", "--grant-types", "device_code,client_credentials")
+    assert code == 1 and "cannot use client_credentials" in err
+    assert run("client", "update", "cli-app", "--grant-types", "device_code")[0] == 0
+
+
+def test_update_nothing_given_but_no_require_consent_is_a_change(run, registry):
+    run("client", "add", "web", "--require-consent")
+    assert run("client", "update", "web", "--no-require-consent")[0] == 0
+    assert "require_consent" not in read(registry)["clients"]["web"]
+
+
+# --- mint -----------------------------------------------------------------------
+
+HOST = "deriva.example.org"
+TOKEN_URL = f"https://{HOST}/authn/token"
+
+
+@pytest.fixture
+def token_endpoint(requests_mock):
+    return requests_mock.post(TOKEN_URL, json={"access_token": "tok-123", "token_type": "bearer",
+                                               "expires_in": 1800})
+
+
+def sent_form(mock):
+    return parse_qs(mock.last_request.text)
+
+
+def test_mint_prints_token_only(run, token_endpoint):
+    code, out, err = run("token", "mint", "svc", HOST, "--secret", "s3cret")
+    assert code == 0
+    assert out == "tok-123\n"
+    assert err == ""
+    form = sent_form(token_endpoint)
+    assert form == {"grant_type": ["client_credentials"]}  # no resource: the client's default_resources apply
+    auth = token_endpoint.last_request.headers["Authorization"]
+    assert auth == "Basic " + base64.b64encode(b"svc:s3cret").decode()
+
+
+def test_mint_request_options(run, requests_mock):
+    mock = requests_mock.post("http://localhost:8080/authn/token", json={"access_token": "t"})
+    code, _, _ = run("token", "mint", "svc", "localhost:8080", "--secret", "s", "--token-url",
+                     "http://localhost:8080/authn/token", "--resource", "urn:a", "--resource", "urn:b",
+                     "--scope", "s1", "--scope", "s2", "--ttl", "600")
+    assert code == 0
+    assert sent_form(mock) == {"grant_type": ["client_credentials"], "resource": ["urn:a", "urn:b"],
+                               "scope": ["s1 s2"], "requested_ttl_seconds": ["600"]}
+
+
+def test_mint_secret_from_file_and_prompt(run, manage, token_endpoint, tmp_path, monkeypatch):
+    secret_file = tmp_path / "secret"
+    secret_file.write_text("from-file\n")
+    assert run("token", "mint", "svc", HOST, "--secret-file", str(secret_file))[0] == 0
+    assert token_endpoint.last_request.headers["Authorization"].endswith(
+        base64.b64encode(b"svc:from-file").decode())
+
+    monkeypatch.setattr(manage.getpass, "getpass", lambda prompt: "typed")
+    assert run("token", "mint", "svc", HOST)[0] == 0
+    assert token_endpoint.last_request.headers["Authorization"].endswith(
+        base64.b64encode(b"svc:typed").decode())
+
+
+def test_mint_secret_file_errors(run, tmp_path):
+    code, _, err = run("token", "mint", "svc", HOST, "--secret-file", str(tmp_path / "absent"))
+    assert code == 1 and "cannot read secret file" in err
+    empty = tmp_path / "empty"
+    empty.write_text("\n")
+    code, _, err = run("token", "mint", "svc", HOST, "--secret-file", str(empty))
+    assert code == 1 and "is empty" in err
+
+
+def test_mint_http_error(run, requests_mock):
+    requests_mock.post(TOKEN_URL, status_code=401,
+                       json={"error": "unauthorized", "code": 401, "message": "unauthorized_client"})
+    code, out, err = run("token", "mint", "svc", HOST, "--secret", "wrong")
+    assert code == 1 and out == ""
+    assert "HTTP 401" in err and "unauthorized_client" in err
+
+
+def test_mint_connection_error(run, requests_mock):
+    requests_mock.post(TOKEN_URL, exc=requests.ConnectionError("refused"))
+    code, out, err = run("token", "mint", "svc", HOST, "--secret", "s")
+    assert code == 1 and out == "" and "failed" in err
+
+
+def test_mint_response_without_token(run, requests_mock):
+    requests_mock.post(TOKEN_URL, json={"token_type": "bearer"})
+    code, _, err = run("token", "mint", "svc", HOST, "--secret", "s")
+    assert code == 1 and "no access_token" in err
+
+
+def test_mint_deriva_cred_bearer_merges(run, token_endpoint, tmp_path):
+    cred = tmp_path / "deriva" / "credential.json"
+    cred.parent.mkdir()
+    cred.write_text(json.dumps({
+        "other.example.org": {"cookie": "webauthn=abc"},
+        HOST: {"cookie": "credenza=old", "client-credentials": {"client_id": "robot"}},
+    }))
+    code, out, _ = run("token", "mint", "svc", HOST, "--secret", "s", "--deriva-cred", str(cred))
+    assert code == 0 and out == "tok-123\n"
+    data = json.loads(cred.read_text())
+    assert data["other.example.org"] == {"cookie": "webauthn=abc"}
+    assert data[HOST] == {"client-credentials": {"client_id": "robot"},
+                          "bearer-token": "tok-123", "auth_type": "service"}
+
+
+def test_mint_deriva_cred_cookie_form(run, token_endpoint, tmp_path):
+    cred = tmp_path / "credential.json"
+    cred.write_text(json.dumps({HOST: {"bearer-token": "old", "auth_type": "service"}}))
+    assert run("token", "mint", "svc", HOST, "--secret", "s", "--deriva-cred", str(cred), "--cookie",
+               "--cookie-name", "webauthn")[0] == 0
+    assert json.loads(cred.read_text())[HOST] == {"cookie": "webauthn=tok-123"}
+
+
+def test_mint_deriva_cred_created(run, token_endpoint, tmp_path):
+    cred = tmp_path / "new" / "credential.json"
+    assert run("token", "mint", "svc", HOST, "--secret", "s", "--deriva-cred", str(cred))[0] == 0
+    assert json.loads(cred.read_text()) == {HOST: {"bearer-token": "tok-123", "auth_type": "service"}}
+    if sys.platform != "win32":
+        assert stat.S_IMODE(os.stat(cred).st_mode) == 0o600
+
+
+def test_mint_deriva_cred_not_json(run, token_endpoint, tmp_path):
+    cred = tmp_path / "credential.json"
+    cred.write_text("not json")
+    code, _, err = run("token", "mint", "svc", HOST, "--secret", "s", "--deriva-cred", str(cred))
+    assert code == 1 and "cannot read credential file" in err
+    assert cred.read_text() == "not json"
+
+
+def test_mint_cookie_requires_deriva_cred(run):
+    code, _, err = run("token", "mint", "svc", HOST, "--secret", "s", "--cookie")
+    assert code == 1 and "--deriva-cred" in err
+
+
+def test_mint_cookiejar(run, token_endpoint, tmp_path):
+    jar_path = tmp_path / "alice.jar"
+    before = int(time.time())
+    assert run("token", "mint", "svc", HOST, "--secret", "s", "--cookiejar", str(jar_path))[0] == 0
+    jar = http.cookiejar.MozillaCookieJar()
+    jar.load(str(jar_path))
+    [cookie] = list(jar)
+    assert (cookie.domain, cookie.name, cookie.value, cookie.path) == (HOST, "credenza", "tok-123", "/")
+    assert cookie.secure
+    assert cookie.expires is not None
+    assert before + 1800 <= cookie.expires <= int(time.time()) + 1800
+    if sys.platform != "win32":
+        assert stat.S_IMODE(os.stat(jar_path).st_mode) == 0o600
+
+    # a second host merges (its port is not part of the cookie domain); the same host
+    # and name is replaced
+    assert run("token", "mint", "svc", "other.example.org:8443", "--secret", "s", "--token-url", TOKEN_URL,
+               "--cookiejar", str(jar_path), "--cookie-name", "webauthn")[0] == 0
+    assert run("token", "mint", "svc", HOST, "--secret", "s", "--cookiejar", str(jar_path))[0] == 0
+    jar = http.cookiejar.MozillaCookieJar()
+    jar.load(str(jar_path))
+    assert sorted((c.domain, c.name) for c in jar) == [(HOST, "credenza"), ("other.example.org", "webauthn")]
+
+
+@pytest.mark.parametrize("env, expected", [
+    ({}, "credenza"),
+    ({"CREDENZA_ENABLE_LEGACY_API": "true"}, "webauthn"),
+    ({"CREDENZA_ENABLE_LEGACY_API": "false"}, "credenza"),
+    ({"CREDENZA_COOKIE_NAME": "site_session"}, "site_session"),
+    ({"CREDENZA_COOKIE_NAME": "site_session", "CREDENZA_ENABLE_LEGACY_API": "true"}, "site_session"),
+])
+def test_mint_cookie_name_follows_server_configuration(run, token_endpoint, tmp_path, monkeypatch, env, expected):
+    """Without --cookie-name, the cookie name is worked out as the server does."""
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    cred = tmp_path / "cred.json"
+    jar_path = tmp_path / "jar"
+    assert run("token", "mint", "svc", HOST, "--secret", "s", "--deriva-cred", str(cred), "--cookie",
+               "--cookiejar", str(jar_path))[0] == 0
+    assert json.loads(cred.read_text())[HOST] == {"cookie": f"{expected}=tok-123"}
+    jar = http.cookiejar.MozillaCookieJar()
+    jar.load(str(jar_path))
+    assert [c.name for c in jar] == [expected]
+
+
+def test_mint_cookie_name_option_wins(run, token_endpoint, tmp_path, monkeypatch):
+    monkeypatch.setenv("CREDENZA_ENABLE_LEGACY_API", "true")
+    jar_path = tmp_path / "jar"
+    assert run("token", "mint", "svc", HOST, "--secret", "s", "--cookiejar", str(jar_path), "--cookie-name", "other")[0] == 0
+    jar = http.cookiejar.MozillaCookieJar()
+    jar.load(str(jar_path))
+    assert [c.name for c in jar] == ["other"]
+
+
+def test_mint_cookiejar_http_token_url_not_secure(run, requests_mock, tmp_path):
+    requests_mock.post("http://localhost:8080/authn/token", json={"access_token": "t", "expires_in": 60})
+    jar_path = tmp_path / "jar"
+    assert run("token", "mint", "svc", "localhost:8080", "--secret", "s", "--token-url",
+               "http://localhost:8080/authn/token", "--cookiejar", str(jar_path))[0] == 0
+    jar = http.cookiejar.MozillaCookieJar()
+    jar.load(str(jar_path))
+    [cookie] = list(jar)
+    assert cookie.domain == "localhost" and not cookie.secure
+
+
+def test_mint_against_real_token_endpoint(run, registry, app, requests_mock, tmp_path):
+    """add-client then mint, with mint's HTTP request served by Credenza's own /token handler."""
+    register_default_hashers()
+    _, secret, _ = run("client", "add", "test-admin", "--claims", '{"roles":["admin"]}')
+    secret = secret.strip()
+
+    app.config["CLIENT_REGISTRY"] = load_client_registry(str(registry))
+    app.config.setdefault("IDP_CLAIM_MAPS", {})
+    if "token" not in app.blueprints:
+        app.register_blueprint(token_mod.token_blueprint)
+    flask_client = app.test_client()
+
+    def forward(request, context):
+        resp = flask_client.post("/token", data=request.body, headers={
+            "Authorization": request.headers["Authorization"],
+            "Content-Type": request.headers["Content-Type"],
+        })
+        context.status_code = resp.status_code
+        return resp.get_data(as_text=True)
+
+    requests_mock.post(TOKEN_URL, text=forward)
+
+    code, out, err = run("token", "mint", "test-admin", HOST, "--secret", secret, "--deriva-cred",
+                         str(tmp_path / "cred.json"))
+    assert code == 0, err
+    token = out.strip()
+    _, session = app.config["SESSION_STORE"].get_active_session_by_session_key(token)
+    assert session is not None and session.is_service
+    assert session.userinfo["sub"] == "urn:credenza:client:auth:client_secret:test-admin"
+    assert session.userinfo.get("roles") == ["admin"]
+    assert session.allowed_resources == [RESOURCE]
+
+    code, out, err = run("token", "mint", "test-admin", HOST, "--secret", "wrong")
+    assert code == 1 and out == "" and "HTTP 401" in err
+
+    run("client", "disable", "test-admin")
+    app.config["CLIENT_REGISTRY"] = load_client_registry(str(registry))
+    code, _, err = run("token", "mint", "test-admin", HOST, "--secret", secret)
+    assert code == 1 and "HTTP 401" in err
+
+
+# --- logging --------------------------------------------------------------------------
+
+def test_status_and_errors_without_debug(run):
+    code, out, err = run("client", "add", "svc", "--secret", "s")
+    assert code == 0 and out == ""
+    assert err.startswith("created new client registry")  # plain message, no timestamp
+    code, _, err = run("client", "delete", "nope")
+    assert code == 1 and err == "credenza-manage: error: no such client: nope\n"
+
+
+def test_debug_logs_steps(run):
+    code, _, err = run("--debug", "client", "add", "svc", "--secret", "s")
+    assert code == 0
+    assert " DEBUG credenza.manage: client registry: " in err
+    assert "validation passed: 1 clients" in err
+    assert " INFO credenza.manage: added client svc" in err
+
+
+def test_debug_never_logs_secrets_or_tokens(run, tmp_path, requests_mock):
+    requests_mock.post(TOKEN_URL, json={"access_token": "TOKEN-VALUE-xyz", "expires_in": 60})
+    _, secret, _ = run("--debug", "client", "add", "svc")
+    code, _, err = run("--debug", "client", "add", "svc2", "--secret", "SUPPLIED-SECRET-abc")
+    assert code == 0
+    code, out, err2 = run("--debug", "token", "mint", "svc", HOST, "--secret", "MINT-SECRET-def",
+                          "--deriva-cred", str(tmp_path / "c.json"), "--cookiejar", str(tmp_path / "jar"))
+    assert code == 0 and out == "TOKEN-VALUE-xyz\n"
+    assert "POST " + TOKEN_URL in err2 and "HTTP 200" in err2
+    for leaked in (secret.strip(), "SUPPLIED-SECRET-abc", "MINT-SECRET-def", "TOKEN-VALUE-xyz"):
+        assert leaked not in err and leaked not in err2
+
+
+def test_unexpected_error(run, manage, monkeypatch):
+    def boom(_args):
+        raise RuntimeError("kaboom")
+    # build_parser() looks cmd_list up at each call, so main() picks up the patch
+    monkeypatch.setattr(manage, "cmd_list", boom)
+    code, _, err = run("client", "list")
+    assert code == 1
+    assert "unexpected error: RuntimeError: kaboom (rerun with --debug for details)" in err
+    assert "Traceback" not in err
+    code, _, err = run("--debug", "client", "list")
+    assert code == 1 and "Traceback" in err
+
+
+def test_logging_state_restored(run):
+    import logging
+    credenza_logger = logging.getLogger("credenza")
+    before = (credenza_logger.level, credenza_logger.propagate, list(credenza_logger.handlers))
+    run("--debug", "client", "add", "svc", "--secret", "s")
+    assert (credenza_logger.level, credenza_logger.propagate, list(credenza_logger.handlers)) == before
+    assert logging.getLogger("credenza.manage").handlers == []
+
+
+def test_debug_never_logs_secrets_or_tokens_over_real_http(run, tmp_path):
+    """With --debug, urllib3's connection logging is on too; it runs only for a real HTTP
+    request (requests-mock bypasses it), so this test serves the token endpoint locally."""
+    import http.server
+    import threading
+
+    class TokenHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            body = json.dumps({"access_token": "TOKEN-VALUE-real", "expires_in": 60}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):  # noqa: A002 - the base class's parameter name
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), TokenHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/authn/token"
+        code, out, err = run("--debug", "token", "mint", "svc", "127.0.0.1", "--secret", "REAL-SECRET-xyz",
+                             "--token-url", url, "--cookiejar", str(tmp_path / "jar"))
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert code == 0 and out == "TOKEN-VALUE-real\n"
+    assert " DEBUG urllib3." in err  # urllib3's own logging ran
+    assert "REAL-SECRET-xyz" not in err and "TOKEN-VALUE-real" not in err
+
+
+# --- secrets ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("argv", [
+    ["client", "add", "svc", "--secret", ""],
+    ["client", "add", "svc", "--secret", "x" * 73],
+])
+def test_bad_secrets_refused_on_add(run, registry, argv):
+    code, out, err = run(*argv)
+    assert code == 1 and out == ""
+    assert "is empty" in err or "longer than 72 bytes" in err
+    assert not registry.exists()
+
+
+def test_bad_secrets_refused_on_rotate_and_update(run, registry):
+    run("client", "add", "svc")
+    before = registry.read_text(encoding="utf-8")
+    for argv in (["client", "rotate-secret", "svc", ""],
+                 ["client", "rotate-secret", "svc", "y" * 100],
+                 ["client", "update", "svc", "--adapter", "client_secret", "--secret", ""]):
+        code, _, err = run(*argv)
+        assert code == 1 and ("is empty" in err or "longer than 72 bytes" in err), (argv, err)
+    assert registry.read_text(encoding="utf-8") == before
+
+
+def test_generated_secret_never_starts_with_dash(manage, monkeypatch):
+    draws = iter(["-starts-with-dash", "--also", "fine-secret"])
+    monkeypatch.setattr(manage.secrets, "token_urlsafe", lambda n: next(draws))
+    assert manage.generate_secret() == "fine-secret"
+
+
+def test_secret_files(run, registry, tmp_path):
+    first = tmp_path / "first.secret"
+    first.write_text("from-file-1\n")
+    code, out, _ = run("client", "add", "svc", "--secret-file", str(first))
+    assert code == 0 and out == ""
+    assert verifies("from-file-1", read(registry)["clients"]["svc"])
+
+    second = tmp_path / "second.secret"
+    second.write_text("from-file-2")
+    code, out, _ = run("client", "rotate-secret", "svc", "--secret-file", str(second))
+    assert code == 0 and out == ""
+    assert verifies("from-file-2", read(registry)["clients"]["svc"])
+
+    code, _, err = run("client", "rotate-secret", "svc", "inline", "--secret-file", str(second))
+    assert code == 1 and "not both" in err
+
+    run("client", "add", "pub", "--public")
+    code, out, _ = run("client", "update", "pub", "--adapter", "client_secret", "--grant-types",
+                       "client_credentials", "--secret-file", str(first))
+    assert code == 0 and out == ""
+    assert verifies("from-file-1", read(registry)["clients"]["pub"])
+
+    code, _, err = run("client", "update", "svc", "--secret-file", str(first))
+    assert code == 1 and "rotate-secret" in err
+
+
+# --- registry writes ------------------------------------------------------------------------
+
+def test_failed_replace_leaves_registry_and_no_temp_file(run, registry, manage, monkeypatch):
+    run("client", "add", "svc")
+    before = registry.read_text(encoding="utf-8")
+
+    def refuse(src, dst):
+        raise OSError("device busy")
+    monkeypatch.setattr(manage.os, "replace", refuse)
+    code, _, err = run("client", "disable", "svc")
+    assert code == 1 and "device busy" in err
+    monkeypatch.undo()
+    assert registry.read_text(encoding="utf-8") == before
+    assert [p.name for p in registry.parent.iterdir() if p.name.endswith(".tmp")] == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+def test_new_registry_mode_follows_umask_and_temp_is_private(run, registry, manage, monkeypatch):
+    seen = {}
+    real_load = manage.load_client_registry
+
+    def spy(path, **kwargs):
+        seen["mode"] = stat.S_IMODE(os.stat(path).st_mode)
+        return real_load(path, **kwargs)
+    monkeypatch.setattr(manage, "load_client_registry", spy)
+    old = os.umask(0o022)
+    try:
+        assert run("client", "add", "svc")[0] == 0
+    finally:
+        os.umask(old)
+    assert seen["mode"] == 0o600                       # while it held the content
+    assert stat.S_IMODE(os.stat(registry).st_mode) == 0o644
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks")
+def test_symlinked_registry_written_through(run, tmp_path, monkeypatch, manage):
+    monkeypatch.setattr(env_config, "dotenv_locations", lambda: [])
+    real = tmp_path / "real.json"
+    link = tmp_path / "link.json"
+    real.write_text(json.dumps({"version": "1", "clients": {}}))
+    link.symlink_to(real)
+    assert manage.main(["--registry", str(link), "client", "add", "svc"]) == 0
+    assert link.is_symlink()
+    assert "svc" in json.loads(real.read_text())["clients"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="fcntl locking is POSIX only")
+def test_registry_lock_is_exclusive(manage, registry):
+    import fcntl
+    registry.write_text(json.dumps({"version": "1", "clients": {}}))
+    with manage.registry_lock(str(registry)):
+        fd = os.open(str(registry) + ".lock", os.O_RDWR)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+
+
+# --- the server's configuration (credenza.env) ------------------------------------------
+
+def test_registry_path_from_credenza_env(manage, tmp_path, monkeypatch, capsys):
+    for name in ("CREDENZA_CLIENT_REGISTRY_FILE", "CREDENZA_COOKIE_NAME", "CREDENZA_ENABLE_LEGACY_API"):
+        monkeypatch.delenv(name, raising=False)
+    registry = tmp_path / "from_env_file.json"
+    dotenv = tmp_path / "credenza.env"
+    dotenv.write_text(f"CREDENZA_CLIENT_REGISTRY_FILE={registry}\n")
+    monkeypatch.setattr(env_config, "dotenv_locations", lambda: [dotenv])
+    assert manage.main(["client", "add", "svc"]) == 0
+    capsys.readouterr()
+    assert "svc" in json.loads(registry.read_text())["clients"]
+
+
+def test_cookie_name_and_ceiling_from_credenza_env(run, token_endpoint, tmp_path, monkeypatch):
+    dotenv = tmp_path / "credenza.env"
+    dotenv.write_text("CREDENZA_ENABLE_LEGACY_API=true\nCREDENZA_MAX_ABSOLUTE_SESSION_LIFETIME_SECONDS=172800\n")
+    monkeypatch.setattr(env_config, "dotenv_locations", lambda: [dotenv])
+    jar_path = tmp_path / "jar"
+    assert run("token", "mint", "svc", HOST, "--secret", "s", "--cookiejar", str(jar_path))[0] == 0
+    jar = http.cookiejar.MozillaCookieJar()
+    jar.load(str(jar_path))
+    assert [c.name for c in jar] == ["webauthn"]
+    code, _, err = run("client", "add", "long", "--max-session-ttl", "100000", "--absolute-lifetime", "100000")
+    assert code == 0 and ": warning:" not in err and "note:" not in err
+
+
+@pytest.mark.parametrize("value, warned", [("86400.0", False), ("0", True), ("lots", True)])
+def test_ceiling_values(run, registry, monkeypatch, value, warned):
+    monkeypatch.setenv("CREDENZA_MAX_ABSOLUTE_SESSION_LIFETIME_SECONDS", value)
+    code, _, err = run("client", "add", "svc", "--absolute-lifetime", "90000")
+    assert code == 0
+    assert ("ignoring CREDENZA_MAX_ABSOLUTE_SESSION_LIFETIME_SECONDS" in err) == warned
+    assert "above the server's ceiling (86400 s" in err
+
+
+# --- checks on existing entries and other clients ---------------------------------------
+
+def test_hand_written_string_lifetimes_stay_editable(run, registry):
+    registry.write_text(json.dumps({"version": "1", "clients": {"hand": {
+        "adapter": {"name": "client_secret", "client_secret_hash": "bcrypt:x"},
+        "allowed_grant_types": ["client_credentials"], "allowed_resources": [RESOURCE],
+        "max_session_ttl_seconds": "3600", "absolute_session_lifetime_seconds": "7200"}}}))
+    code, _, err = run("client", "update", "hand", "--desc", "edited")
+    assert code == 0, err
+    assert read(registry)["clients"]["hand"]["desc"] == "edited"
+
+
+def test_lifetimes_checked_only_for_client_credentials(run, registry):
+    code, _, err = run("client", "add", "cli", "--public", "--max-session-ttl", "90000")
+    assert code == 0 and "note:" not in err and ": warning:" not in err
+
+
+def test_client_credentials_needs_allowed_resources(run, registry):
+    code, _, err = run("client", "add", "svc", "--resources", "")
+    assert code == 1 and "needs at least one allowed resource" in err
+    assert run("client", "add", "pub", "--public", "--resources", "")[0] == 0
+
+
+def test_confidential_client_without_adapter_warned(run, registry):
+    registry.write_text(json.dumps({"version": "1", "clients": {"odd": {
+        "allowed_grant_types": ["device_code"], "allowed_resources": [RESOURCE]}}}))
+    code, _, err = run("client", "update", "odd", "--desc", "x")
+    assert code == 0 and "neither public nor has an adapter" in err
+
+
+def test_auth_methods_case_insensitive(run, registry):
+    assert run("client", "add", "svc", "--auth-methods", "Client_Secret_Basic")[0] == 0
+    assert read(registry)["clients"]["svc"]["allowed_auth_methods"] == ["client_secret_basic"]
+    assert run("client", "set-field", "svc", "allowed_auth_methods", '["CLIENT_SECRET_POST"]')[0] == 0
+
+
+@pytest.mark.parametrize("host, domain", [("[::1]:8443", "::1"), ("[2001:db8::1]", "2001:db8::1"),
+                                          ("h.example.org:8443", "h.example.org"), ("localhost", "localhost")])
+def test_cookie_domain(manage, host, domain):
+    assert manage.cookie_domain(host) == domain
+
+
+def test_option_after_action_overrides_option_before_group(manage, registry, tmp_path, capsys):
+    other = tmp_path / "other.json"
+    assert manage.main(["--registry", str(registry), "client", "add", "svc", "--registry", str(other)]) == 0
+    capsys.readouterr()
+    assert not registry.exists() and "svc" in json.loads(other.read_text())["clients"]
+
+
+# --- when the server sees a change (CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL) ------------
+
+@pytest.fixture
+def configured(registry, monkeypatch, manage, capsys):
+    """Run commands against the registry the server configuration names (no --registry),
+    with the reload interval given; returns (run, sleeps)."""
+    monkeypatch.setenv("CREDENZA_CLIENT_REGISTRY_FILE", str(registry))
+    sleeps = []
+    monkeypatch.setattr(manage.time, "sleep", sleeps.append)
+    gensalt = manage.bcrypt.gensalt
+    monkeypatch.setattr(manage.bcrypt, "gensalt", lambda: gensalt(rounds=4))
+
+    def run_configured(*argv, interval=None):
+        if interval is None:
+            monkeypatch.delenv("CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL", raising=False)
+        else:
+            monkeypatch.setenv("CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL", interval)
+        code = manage.main(list(argv))
+        out, err = capsys.readouterr()
+        return code, out, err
+    return run_configured, sleeps
+
+
+def test_note_when_the_server_reloads(configured):
+    run_configured, sleeps = configured
+    code, _, err = run_configured("client", "add", "svc", interval="2")
+    assert code == 0 and "note: the server reloads the registry within 2 s" in err
+    assert sleeps == []
+
+
+def test_note_when_the_server_does_not_reload(configured):
+    run_configured, _ = configured
+    code, _, err = run_configured("client", "add", "svc")
+    assert code == 0 and "the server does not reload the registry" in err and "restart it" in err
+
+
+def test_no_note_for_another_registry(run, registry, monkeypatch):
+    """A registry given with --registry may belong to a server configured elsewhere."""
+    monkeypatch.setenv("CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL", "0")
+    code, _, err = run("client", "add", "svc")
+    assert code == 0 and "note:" not in err
+
+
+def test_wait(configured):
+    run_configured, sleeps = configured
+    code, _, err = run_configured("client", "add", "svc", "--wait", interval="2")
+    assert code == 0 and sleeps == [2.5] and "waiting 2.5 s" in err
+    # no change, no wait
+    run_configured("client", "enable", "svc", "--wait", interval="2")
+    assert sleeps == [2.5]
+
+
+def test_wait_works_for_any_registry(run, registry, monkeypatch, manage):
+    """--wait is the operator's request: it uses the configured interval whichever file
+    is written (in CI the registry is often given with --registry)."""
+    sleeps = []
+    monkeypatch.setattr(manage.time, "sleep", sleeps.append)
+    monkeypatch.setenv("CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL", "1")
+    assert run("client", "add", "svc", "--wait")[0] == 0
+    assert sleeps == [1.5]
+
+
+def test_wait_refused_when_reloading_is_off(configured, registry):
+    run_configured, sleeps = configured
+    code, _, err = run_configured("client", "add", "svc", "--wait")
+    assert code == 1 and "--wait needs the server's CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL" in err
+    assert not registry.exists() and sleeps == []
+
+
+def test_invalid_reload_interval_warned(configured):
+    run_configured, _ = configured
+    code, _, err = run_configured("client", "add", "svc", interval="NaN")
+    assert code == 0 and "the server would not start with it" in err and "note:" not in err
+
+
+def test_default_resource_from_server_configuration(run, registry, monkeypatch):
+    monkeypatch.setenv("CREDENZA_LEGACY_DEFAULT_RESOURCE", "urn:example:all")
+    assert run("client", "add", "svc")[0] == 0
+    entry = read(registry)["clients"]["svc"]
+    assert entry["allowed_resources"] == ["urn:example:all"] == entry["default_resources"]

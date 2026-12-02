@@ -400,8 +400,12 @@ Its schema and table names are placeholders: the data access request tables are 
 ## 3. `client_registry.json`
 
 Defines registered OAuth clients and their authorization policy. The registry is loaded at startup;
-changes require a restart. The JSON key for each client entry is used as the authoritative
+changes take effect at a restart, or within `CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL` seconds when
+reloading is enabled (section 1.5). The JSON key for each client entry is used as the authoritative
 `client_id`.
+
+`credenza-manage` creates and edits these entries, including secret hashing and the checks the
+server would otherwise apply only at request time; see [credenza-manage.md](credenza-manage.md).
 
 ```json
 {
@@ -440,7 +444,7 @@ The top-level `version` string is informational and used for audit/drift detecti
 | `additional_claims`                 | `{}`        | Static claims stored in the session's userinfo for sessions issued to this client. Introspection returns them only through Credenza's identity model, or when the introspecting client lists them in `introspection_include_claims`.                                                                                                                                                |
 | `allowed_claims`                    | `[]`        | Subset of `additional_claims` keys that may be included in responses.                                                                                                                                                                                                                                                                                                               |
 | `max_session_ttl_seconds`           | `1800`      | Maximum TTL for a single session issuance (authorization code, client credentials, token exchange). Requested TTLs are clamped to this value. Not used by the device flow, whose lifetime is set per realm by `session_max_lifetime`.                                                                                                                                               |
-| `absolute_session_lifetime_seconds` | `86400`     | Hard upper bound on total session lifetime. A session cannot be extended past `created_at + absolute_session_lifetime_seconds`.                                                                                                                                                                                                                                                     |
+| `absolute_session_lifetime_seconds` | the ceiling | Hard upper bound on the total lifetime of this client's `client_credentials` sessions: such a session cannot be extended past `created_at + absolute_session_lifetime_seconds`. Clamped to `CREDENZA_MAX_ABSOLUTE_SESSION_LIFETIME_SECONDS` (86400 s by default); unset means that ceiling. Not used for other grants. |
 
 ### 3.2 Adapter block
 

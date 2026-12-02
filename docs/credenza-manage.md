@@ -1,0 +1,395 @@
+# credenza-manage
+
+`credenza-manage` edits Credenza's client registry (`client_registry.json`): it creates,
+changes and removes clients of every kind, and it mints `client_credentials` tokens for
+tests, CI and ad hoc use. It replaces hand-editing the registry, including the
+secret-hashing step, and catches the mistakes the server would otherwise accept
+silently or only report at request time.
+
+The design is in [ADR-0010](ADR-0010-credenza-manage-cli.md). This document is the
+operator's guide.
+
+## Running It
+
+`credenza-manage` is installed with Credenza (`pip install .`, or `pip install -e .` for
+development) and is also runnable as `python -m credenza.manage`.
+
+Commands are grouped by what they act on: `credenza-manage <group> <action>`.
+
+| Group | Actions |
+|-------|---------|
+| `client` | `add`, `update`, `delete`, `list`, `show`, `enable`, `disable`, `rotate-secret`, `set-field`, `unset-field`, `set-claim`, `unset-claim` |
+| `token` | `mint` |
+| `secret` | `hash`, `generate` |
+
+`credenza-manage <group> --help` lists a group's actions, and
+`credenza-manage <group> <action> --help` every option of an action. `--debug` may go
+before the group or after the action; so may `--registry`, for `client` actions (the
+only ones that use the registry).
+
+**The server's configuration:** The tool reads Credenza's settings the way the server
+does: the process environment, over the first `credenza.env` found
+(`/etc/credenza/credenza.env`, `~/credenza.env`, `./config/credenza.env`,
+`./credenza.env`), over the server defaults. That gives it the registry file, the
+registry reload interval, the session cookie name, the absolute-lifetime ceiling and the
+default resource. Run it as the server is run (on the Credenza host, from the server's
+working directory) and these match the server's; elsewhere, pass `--registry` and
+`--cookie-name`, and set the others as the server has them.
+
+**Which registry file:** `--registry PATH` names the file. Without it, the command uses
+`CREDENZA_CLIENT_REGISTRY_FILE` from the server's configuration, and then
+`config/client_registry.json`; a relative path is resolved against the current
+directory. Every change names the file it wrote, and only `client add` creates a
+registry file that does not exist (and says so), so a wrong path shows up at once rather
+than as a new, empty registry.
+
+**Output:** stdout carries only a command's result: a generated secret, a token, or the
+output of `client list`, `client show`, `secret hash` and `secret generate`. That makes
+results safe to capture:
+
+```sh
+SECRET=$(credenza-manage client add ci-admin)
+TOKEN=$(credenza-manage token mint ci-admin localhost --secret "$SECRET")
+```
+
+Status messages, warnings and errors go to stderr. Exit status is 0 on success, 1 on an
+error, 2 on a usage error, and 130 when interrupted.
+
+**Debugging:** `--debug` (`credenza-manage --debug client add ...`, or at the end) logs
+each step to stderr with timestamps: which registry file was chosen and why, what was
+loaded, the validation of every write, where a secret came from, and the token request
+and response. It also shows Credenza's own debug output and HTTP connection details, and
+full tracebacks for unexpected errors. Secret and token values are never logged.
+
+## How Changes Reach the Server
+
+Credenza reads the registry at startup. A running server sees changes only if it
+reloads the registry, which is off by default:
+
+- With `CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL` set (seconds, see
+  [configuration.md](configuration.md)), the server checks the file at most once per
+  interval and reloads it when it has changed. A script that adds a client and then
+  uses it must wait at least that long in between.
+- Without it, a change takes effect when the server restarts.
+- Each Credenza process reloads on its own, so with several processes a change
+  reaches them one by one. Reloading suits single-process standalone and CI
+  deployments; multi-process production deployments usually restart instead.
+
+After each change the tool says which applies, from the server's configuration: "the
+server reloads the registry within 2 s", or "restart it to apply this change". It says
+so only when it wrote the registry that configuration names; for another file (one
+given with `--registry` for a server configured elsewhere, such as a container) it
+cannot know. `--wait` on any command that changes the registry waits out the reload
+interval (plus a margin) after the change, so the next request to the server sees it;
+it uses the interval from the server configuration the tool sees, and is refused when
+reloading is off there.
+
+**How the file is written:** Every change is written to a temporary file next to the
+registry, created with mode 0600 since the registry may hold secrets, and loaded with
+the server's own registry loader before it replaces the registry, so the registry never
+holds content the server would reject, even for a moment. The replacement is atomic, the
+previous content is kept in `<registry>.bak`, and the file's mode, and its owner when run
+as root, carry over, so the server can still read a file edited by another account; a
+new registry gets the umask's usual mode. A symlinked registry is written through the
+link. On POSIX systems a lock (`<registry>.lock`) serializes changes, so two runs at once
+cannot lose each other's change. Entries and keys the tool does not manage are preserved
+as they are. The file is rewritten with 2-space indentation, so hand formatting is not
+kept.
+
+**Registries generated at deploy time:** In some deployments the registry file is not
+maintained on the server at all. The deployment tooling writes it on every deploy, from
+a template kept in source control whose placeholders, such as
+`"client_secret": "${SVC_SECRET}"`, are filled in from a secret store. Editing the
+written file there is pointless, since the next deploy replaces it; change the template
+instead, and use the tool for the part that is hard to do by hand, the secret's hash
+(see [Registries Generated at Deploy Time](#registries-generated-at-deploy-time)).
+
+## Kinds of Client
+
+| Kind | Authenticates with | Created with |
+|------|--------------------|--------------|
+| Confidential, `client_secret` (the default) | a secret, stored as a bcrypt hash | `client add <id>` |
+| Confidential, `aws_presigned` | a presigned AWS STS request proving an IAM role | `client add <id> --adapter aws_presigned --adapter-config '{"role_arn": "..."}'` |
+| Public | nothing; it cannot keep a secret (CLIs, browser apps) | `client add <id> --public` |
+
+A client's grant types say which flows it may use: `client_credentials` (a service
+acting as itself), `device_code` (a CLI where the user signs in through a browser),
+`authorization_code` (an application redirecting the user to sign in), and
+`token_exchange` (a service trading a user's token for one scoped to another resource).
+The default is `client_credentials`, or `device_code` for a public client.
+
+## Recipes
+
+### Test Identities for CI
+
+A CI job, or a local test stack, can create fabricated identities with no identity
+provider, mint their tokens, and hand them to test code. Run the server with
+`CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL=1`, and give the tool the same value, so
+`--wait` on the last change waits for the server to see both.
+
+```sh
+export CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL=1   # as the server has it
+credenza-manage --registry "$REG" client add test-admin --claims '{"roles":["admin"]}' > admin.secret
+credenza-manage --registry "$REG" client add test-reader --claims '{"roles":["reader"]}' --wait > reader.secret
+
+credenza-manage token mint test-admin localhost --secret-file admin.secret --deriva-cred admin.cred.json
+READER=$(credenza-manage token mint test-reader localhost --secret-file reader.secret)
+curl -H "Authorization: Bearer $READER" https://localhost/ermrest/catalog/1
+```
+
+Prefer bearer tokens. `--deriva-cred` writes the same `bearer-token` entry deriva-py's
+own `service-login` writes, keyed by the host name, so any deriva-py client reading that
+credential file uses it. curl, requests and most HTTP clients can send the token
+themselves in an `Authorization: Bearer` header, which the server checks before any
+cookie.
+
+For clients that can only send a cookie, `--deriva-cred ... --cookie` writes a `cookie`
+entry instead, and `--cookiejar PATH` writes a Netscape-format cookie file for `curl -b`
+and `requests`. A cookie works only under the name the server uses. Without
+`--cookie-name`, `token mint` works the name out as the server does, from the server's
+configuration (see [Running It](#running-it)): `CREDENZA_COOKIE_NAME` when set, else
+`webauthn` when `CREDENZA_ENABLE_LEGACY_API` is true, else `credenza`. Away from the
+server's configuration, pass `--cookie-name`. A cookie under the wrong name is not an
+error: the server ignores it and treats the request as anonymous.
+
+Credential and cookie files are written with mode 0600 (never readable by others, even
+while being written), and an existing file keeps its other entries and, when the tool
+runs as root, its owner, so that minting into a service account's file with `sudo` does
+not take the file away from that account.
+
+A test run is shorter than a token's lifetime, so one `token mint` per identity per run is
+enough. `token mint` does not retry: a failure is reported at once with the HTTP status and
+the server's error message.
+
+### A Service Account
+
+```sh
+credenza-manage client add ingest-svc --desc "Nightly ingest" \
+    --scopes ingest --max-session-ttl 7200 \
+    --claims '{"name": "Ingest Service Account", "roles": ["curator"]}'
+```
+
+The generated secret is printed once; give it to the service, which then uses the
+`client_credentials` grant (for a deriva-py program, `deriva-credenza-auth-utils
+service-login --auth-method client_secret_basic`). The `additional_claims` become the
+session's identity attributes, as a real login's would. The service's subject is
+`urn:credenza:client:auth:client_secret:<client_id>`.
+
+### An AWS Role-Based Service
+
+A service running in AWS can authenticate with its IAM role instead of a secret:
+
+```sh
+credenza-manage client add etl --desc "Containerized ETL" \
+    --adapter aws_presigned \
+    --adapter-config '{"role_arn": "arn:aws:iam::123456789012:role/etl"}' \
+    --scopes etl-ingest --max-session-ttl 7200 --absolute-lifetime 86400
+```
+
+There is no secret to print or rotate. The client signs an AWS STS request with its
+role credentials (deriva-py: `service-login --auth-method aws_presigned`); `token mint` does
+not apply to it.
+
+### A Public CLI Client
+
+```sh
+credenza-manage client add my-cli --public --desc "Command-line tool"
+```
+
+A public client has no adapter and no secret, and defaults to the `device_code` grant.
+It cannot use `client_credentials`, which authenticates the client itself. It can be
+given `token_exchange`, but the server then exchanges tokens for it without
+authenticating it, so anyone holding a user's token can exchange it as this client; the
+tool warns. A device login's session lifetime comes from the realm's configuration, not
+from the client's `max_session_ttl_seconds` or `absolute_session_lifetime_seconds`.
+
+### A Web Application with Consent
+
+A confidential application that signs users in, calls services as the user, and asks
+the user's consent first:
+
+```sh
+credenza-manage client add portal --desc "Data Portal" \
+    --grant-types authorization_code,token_exchange \
+    --redirect-uris https://portal.example.org/callback \
+    --token-exchange-targets urn:deriva:rest:service:all \
+    --resources urn:deriva:rest:service:all,https://portal.example.org/api \
+    --scopes openid,email,profile --default-scopes "" \
+    --require-consent --consent-display-name "Data Portal"
+credenza-manage client set-field portal consent_labels \
+    '{"https://portal.example.org/api": "Use the Data Portal API on your behalf"}'
+```
+
+`authorization_code` needs `--redirect-uris` and `token_exchange` needs
+`--token-exchange-targets`; without them the grant cannot be used, and the tool warns.
+
+### A Public Browser Client
+
+A browser application using the authorization code flow with PKCE:
+
+```sh
+credenza-manage client add chat-ui --public --grant-types authorization_code \
+    --redirect-uris https://chat.example.org/callback \
+    --scopes openid,email,profile --default-scopes "" --require-consent
+```
+
+### Changing a Client
+
+`client update` changes only the settings given:
+
+```sh
+credenza-manage client update ingest-svc --desc "Hourly ingest" --max-session-ttl 3600
+credenza-manage client update portal --redirect-uris https://portal.example.org/callback,https://staging.example.org/callback
+credenza-manage client update ingest-svc --claims '{"name": "Ingest", "roles": ["curator", "writer"]}'  # replaces all claims
+```
+
+- A list option given as `''` clears that setting, except `--grant-types`: a client needs
+  at least one grant.
+- `--resources` (or `--scopes`) carries the default resources (or scopes) along when they
+  were the same as the allowed list before; defaults set apart are left as they are, and
+  must stay a subset of the new allowed list.
+- `--adapter` replaces the client's authentication (switching to `client_secret`
+  generates and prints a new secret, or takes `--secret`/`--secret-file`), `--public`
+  removes it, and `--adapter-config` without `--adapter` merges settings into the
+  current adapter, e.g. a new `role_arn`. A `client_credentials` client must change its
+  grants in the same command to become public: `--public --grant-types device_code`.
+- `client set-claim` and `client unset-claim` change one key of `additional_claims`.
+- `client set-field` and `client unset-field` change any other field the server reads, by
+  its registry name, with a JSON value:
+  `client set-field portal allowed_auth_methods '["client_secret_basic"]'`. A field name
+  the server does not know is refused, so a misspelling cannot slip in, and so is a
+  value of the wrong JSON type: the server would silently reinterpret it (a string
+  `"false"` for `enabled` counts as true; a string for a list becomes a list of its
+  characters). `adapter` and `public` are not settable this way; they change together,
+  through `client update --adapter` or `--public`.
+
+### Rotating, Disabling and Removing
+
+```sh
+credenza-manage client rotate-secret ingest-svc                          # new random secret, printed once
+credenza-manage client rotate-secret ingest-svc --secret-file new.secret # a secret of your choosing, not printed
+credenza-manage client disable ingest-svc                                # stops new tokens
+credenza-manage client enable ingest-svc
+credenza-manage client delete ingest-svc
+```
+
+Rotating, disabling and deleting stop the client from getting new tokens once the
+server sees the change. Tokens already issued stay valid until they reach their idle
+TTL or absolute lifetime. `client disable` keeps the entry, claims and secret hash for
+re-enabling.
+
+### Registries Generated at Deploy Time
+
+When deployment tooling writes the registry from a template, the template (or the secret
+store that fills it) should hold the secret's hash, not the secret: then the plaintext
+secret lives only with the client that uses it, and neither the template, the secret
+store nor the written registry file can be used to authenticate as the client.
+
+```sh
+credenza-manage secret generate    # a new secret and its hash: {"client_secret": "...", "client_secret_hash": "bcrypt:..."}
+credenza-manage secret hash        # the hash of an existing secret (prompts twice)
+```
+
+Give the `client_secret` to the client, and put the hash in the template in place of a
+plaintext secret:
+
+```json
+"adapter": {"name": "client_secret", "client_secret_hash": "${SVC_SECRET_HASH}"}
+```
+
+### Looking at the Registry
+
+`client list` shows one row per client: kind (reserved for robot clients; `-` for
+others), authentication (`client_secret`, `aws_presigned` or `public`), enabled, realm,
+creation and secret-rotation times (for clients the tool created), lifetimes and claim
+keys. `client show <client_id>` prints the full
+entry with secrets replaced by markers; a plaintext secret is marked as such, since one
+in the registry is worth replacing with `client rotate-secret`.
+
+## Rules the Tool Enforces
+
+These checks apply to `client add`, `client update`, `client set-field` and `client unset-field` alike, in
+addition to the server's own validation of every write.
+
+Where a rule concerns settings the command did not touch (an entry written by hand, or
+by an older version), the tool warns and leaves the entry as it is, so it stays
+editable; it refuses only what the command itself would introduce.
+
+**Lifetimes:** A client's `max_session_ttl_seconds` (server default 1800 s) caps the
+sessions it gets through `client_credentials`, `authorization_code` and
+`token_exchange`, and is the idle TTL of a `client_credentials` session: a token that
+goes unused that long ends. Its `absolute_session_lifetime_seconds` applies to
+`client_credentials` sessions only, and ends them regardless of use. Neither affects
+device logins, whose lifetime comes from the realm's configuration. The tool checks the
+two against each other, and against the ceiling, only for clients with the
+`client_credentials` grant. The server caps every absolute
+lifetime at `CREDENZA_MAX_ABSOLUTE_SESSION_LIFETIME_SECONDS` (86400 s by default; it can
+be raised, with no upper limit, and lifetimes above 14 days are audited), and shortens
+an idle TTL longer than the absolute lifetime, so `expires_in` is always honest.
+
+- An absolute lifetime shorter than the idle TTL is refused: the entry would contradict
+  itself.
+- An absolute lifetime above the server's ceiling gets a warning: the server will end
+  those sessions at the ceiling.
+- An idle TTL the server will shorten gets a note.
+
+The tool reads the ceiling from the server's configuration (see
+[Running It](#running-it)).
+
+**Grant types:** Only the four grants the token endpoint implements are accepted, by
+short name or URN.
+
+- A public client cannot have `client_credentials`: the server would answer with an
+  error, finding nothing to authenticate the client with.
+- A `client_credentials` client needs at least one allowed resource; without one the
+  server answers with an error.
+- A public client with `token_exchange` is allowed, with a warning: the server
+  exchanges tokens for a public client without authenticating it.
+- `authorization_code` without redirect URIs, and `token_exchange` without targets, get
+  a warning: the grant cannot be used.
+
+**Authentication methods:** `--auth-methods` must name methods the client's adapter
+implements (`client_secret_basic` and `client_secret_post` for `client_secret`,
+`aws_presigned_getcalleridentity` for `aws_presigned`), compared without regard to case.
+With the `client_secret` adapter, an unknown method makes every token request from that
+client fail with a server error; the `aws_presigned` adapter skips unknown methods, and
+refuses the client only if none of its methods is known.
+Without the option, the client may use every method its adapter implements.
+
+**Resources and scopes:** Allowed resources bound what a client's tokens may be used
+for (default: the server's `CREDENZA_LEGACY_DEFAULT_RESOURCE`,
+`urn:deriva:rest:service:all` unless configured); default resources are what a token gets
+when the request names none. Defaults must be a subset of the allowed list. `client add`
+sets the defaults equal to the allowed list unless told otherwise. What an empty default
+list means depends on the grant: a `client_credentials` request that names no resource
+is refused; a token exchange that names none gets every resource it is permitted.
+
+Scopes differ in one important way: an empty `allowed_scopes` list means the server does
+not restrict scopes at all, for any grant. `client add` leaves it empty unless
+`--scopes` is given, so a client meant to be limited to particular scopes must name
+them.
+
+**Secrets:** Secrets are generated with 256 bits of randomness (never starting with
+`-`, so they can follow an option on a command line), stored only as bcrypt hashes, and
+printed at most once. An empty secret is refused (it would authenticate with no
+password), and so is one longer than 72 bytes, bcrypt's limit. Secrets enter the
+registry only through `--secret`, `--secret-file`, generation, `client rotate-secret`,
+and the hashes `secret hash` and `secret generate` produce: `--adapter-config` and
+`client set-field` refuse secret keys, and `client set-field` cannot change the adapter
+at all. A secret given on the command line is visible in shell history and the process
+list; prefer the generated secret, `--secret-file`, or the prompt.
+
+## Command Summary
+
+| Command | Purpose |
+|---------|---------|
+| `client add <id>` | Register a client of any kind. |
+| `client update <id>` | Change the settings given. |
+| `client set-field <id> <field> <json>` / `client unset-field <id> <field>` | Set or remove any field the server reads. |
+| `client set-claim <id> <key> <json>` / `client unset-claim <id> <key>` | Set or remove one `additional_claims` key. |
+| `client rotate-secret <id> [<secret>\|random] [--secret-file PATH]` | Rotate a `client_secret` client's secret. |
+| `client enable <id>` / `client disable <id>` | Allow or stop new tokens for a client. |
+| `client delete <id>` | Remove a client. |
+| `client list` / `client show <id>` | Inspect the registry; secrets are never shown. |
+| `secret hash` / `secret generate` | Print the hash of a secret, or a new secret and its hash, for registries generated at deploy time. |
+| `token mint <id> <host>` | Get a `client_credentials` token; print it, and optionally write credential or cookie files. |
