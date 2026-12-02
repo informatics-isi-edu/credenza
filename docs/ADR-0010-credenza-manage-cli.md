@@ -10,7 +10,7 @@ Decision Date: 2026-09-01
 | Date       | Status   | Notes                                                                                                                       |
 |------------|----------|-----------------------------------------------------------------------------------------------------------------------------|
 | 2026-09-01 | Proposed | Initial draft                                                                                                               |
-| 2026-12-01 | Proposed | Revised after review: durable robot daemons (Section 3.7), audit/revocation without an admin endpoint (Section 3.8), bearer-token default, deriva-py changes (Section 6.3), refresh tokens rejected (Section 4.6), `add-robot` one-step robot setup with secret inline in the deriva-py credential file by default and the server's default absolute lifetime (Sections 3.4, 3.7), bdbag keychain left to `service-login` with its 24 h limit noted (Section 6.3), planned server-host session listing/revocation without an admin endpoint (Section 3.9) |
+| 2026-12-01 | Proposed | Revised after review: durable robot daemons (Section 3.7), audit/revocation without an admin endpoint (Section 3.8), bearer-token default, deriva-py changes (Section 6.3), refresh tokens rejected (Section 4.6), `add-robot` one-step robot setup with secret inline in the deriva-py credential file by default and the server's default absolute lifetime (Sections 3.4, 3.7), bdbag keychain left to `service-login` with its 24 h limit noted (Section 6.3), planned server-host session listing/revocation without an admin endpoint (Section 3.9), `addrobot` reframed as the robot-daemon tool rather than a testing tool, `add-robot` idle TTL defaults to the absolute lifetime so robot sessions last 24 h regardless of activity (Sections 2.1, 3.7) |
 
 ---
 
@@ -32,17 +32,19 @@ dev-machine and CI/GitHub-workflow test scenarios. Concretely, that workflow is:
    credential files across test cases in the same run.
 
 `webauthn2-manage` (`webauthn/bin/webauthn2-manage`) supports this today via `adduser`/
-`passwd`/`addattr`/`assign` (local "database" provider, steps 1-2) and `addrobot`
-(fabricates an identity and a session credential file in one call, collapsing steps
-2-3). The concern: does Credenza have an equivalent, or does dropping webauthn2 force
-every standalone/CI test scenario to stand up a full IDP (Keycloak, etc.) just to run
-local tests?
+`passwd`/`addattr`/`assign` against its local "database" provider (steps 1-2), with
+sessions for step 3 obtained by logging in as those accounts. The concern: does
+Credenza have an equivalent, or does dropping webauthn2 force every standalone/CI test
+scenario to stand up a full IDP (Keycloak, etc.) just to run local tests?
 
-A second, longer-lived use of the same webauthn2 machinery is the **robot daemon**: a
-permanent process (typically a `PollingErmrestCatalog.blocking_poll()` loop) that runs
-under a fabricated robot identity for months. Its credential must stay valid for the
-life of the process. A robot that works on one iteration and then silently starts
-acting as anonymous because its session expired is the failure to avoid.
+A separate topic, unrelated to testing, is the **robot daemon**: a permanent,
+project-specific worker process (for example one built on `PollingErmrestCatalog`)
+that runs under a fabricated robot identity for months. `webauthn2-manage addrobot`
+exists for this: it fabricates a robot identity and writes a session credential file
+for it in one call. The daemon's credential must stay valid for the life of the
+process, however active or idle it is. A robot that works on one iteration and then
+silently starts acting as anonymous because its session expired is the failure to
+avoid.
 
 ### 2.2 What Credenza Already Provides
 
@@ -99,10 +101,11 @@ acting as anonymous because its session expired is the failure to avoid.
 In short: one `ClientRecord` per M2M identity (client_secret adapter, `additional_claims`
 for roles/groups, `default_resources` matching the deployment's `session_resource_ids`)
 already gets a caller a fully-formed session with zero upstream IDP dependency, via a
-single `client_credentials` POST -- functionally equivalent to `webauthn2-manage
-addrobot` for the fabricated-test-identity case, and equally usable for any other M2M
-service credential Credenza is meant to issue. What it does not give is a token that
-lives forever; Section 3.7 covers how a durable robot stays authenticated anyway.
+single `client_credentials` POST -- functionally equivalent to a webauthn2 test
+account plus a login for the test case, and equally usable for any other M2M service
+credential Credenza is meant to issue, robot daemons included. What it does not give
+is a token that lives forever; Section 3.7 covers how a durable robot stays
+authenticated anyway, replacing `addrobot`.
 
 ### 2.3 The Gap
 
@@ -258,9 +261,9 @@ credenza-manage add-client <client_id>
 
 credenza-manage add-robot <client_id> <hostname>
     [--desc <text>] [--realm <realm>] [--resources ...] [--scopes ...] [--claims ...]
-    [--max-session-ttl <seconds>]  (idle TTL; server default 1800)
-    [--absolute-lifetime <seconds>] (default: the server's, 86400 s; must be >=
-                                     --max-session-ttl)
+    [--absolute-lifetime <seconds>] (default: the server's, 86400 s)
+    [--max-session-ttl <seconds>]   (idle TTL; default: equal to the absolute lifetime;
+                                     must not exceed it)
     [--deriva-cred <path>]          (default: deriva-py's default credential file in the
                                      home directory of --owner, or of the current user)
     [--secret-file <path>]          (keep the secret in this file instead of inline)
@@ -272,8 +275,9 @@ credenza-manage add-robot <client_id> <hostname>
 
     Set up a robot daemon (Section 3.7) in one step:
       1. Create the client as add-client would, with robot defaults:
-         allowed_grant_types=["client_credentials"] and "kind": "robot"
-         (Section 3.2).
+         allowed_grant_types=["client_credentials"], an idle TTL equal to the
+         absolute lifetime (so a session lasts its full lifetime regardless of the
+         robot's activity; Section 3.7), and "kind": "robot" (Section 3.2).
       2. Generate the secret. It is never printed.
       3. Write a client-credentials entry for <hostname> into the deriva-py credential
          file (Section 6.3), with the secret inline. With --secret-file, write the
@@ -389,10 +393,10 @@ credenza-manage mint <client_id> <hostname>
 The token is an access token only. `client_credentials` never returns a refresh token
 (RFC 6749 Section 4.4.3; `token.py` returns `access_token`, `token_type` and
 `expires_in`), so a minted token lives within the bounds in Section 2.2 and is then
-gone. `mint` has no "extend existing session" mode (unlike `webauthn2-manage
-addrobot`): each call is simply a fresh mint. `mint` works for any registered
-confidential client, not just fabricated test identities -- it's the same action an
-operator would otherwise perform by hand with `curl` against `/authn/token`.
+gone. `mint` has no "extend existing session" mode: each call is simply a fresh
+mint. `mint` works for any registered confidential client, not just fabricated test
+identities -- it's the same action an operator would otherwise perform by hand with
+`curl` against `/authn/token`.
 
 `mint` is a one-shot tool for tests, CI and ad hoc use. It is not how a durable robot
 stays authenticated; that is Section 3.7.
@@ -510,11 +514,10 @@ Applying the general-purpose tool to the scenario in Section 2.1:
 A test run is shorter than the default idle TTL and absolute lifetime, so one mint per
 persona per run is enough.
 
-Steps 2 and 3 remain two calls rather than one (`webauthn2-manage addrobot` collapses
-them into one because webauthn2's local "database" provider and its session mechanism
-are the same subsystem). Splitting them here is intentional and generalizes beyond
-testing: a client's registry entry (roles, resources, scopes) is durable,
-version-controllable policy state meant to be defined once and reused; minting a
+Steps 2 and 3 remain two calls, as they were with webauthn2. Keeping them separate is
+intentional and generalizes beyond testing: a client's registry entry (roles,
+resources, scopes) is durable, version-controllable policy state meant to be defined
+once and reused; minting a
 credential from an existing entry is a cheap, repeatable action that shouldn't require
 re-specifying that policy every time -- true whether the client is a disposable CI
 persona or a long-lived production service integration.
@@ -527,7 +530,7 @@ Worse, the end of a token is not reliably visible to the daemon:
 answer from `PUT /authn/session` (`webauthn/webauthn2/util.py:494-498`), so ermrest and
 hatrac treat a request bearing a dead token as anonymous. Where the catalog's ACLs
 refuse anonymous access, the daemon gets 401/403. Where they allow anonymous reads, a
-poll quietly returns fewer rows, or none, and the daemon concludes there is no work.
+query quietly returns fewer rows, or none, and the daemon concludes there is no work.
 A daemon therefore cannot wait for an error to learn that its token has died.
 
 **Decision: the durable credential is the client secret; tokens are disposable and
@@ -562,19 +565,27 @@ robot's side of this in one command. The renewal works as follows:
    out.
 
 This needs no new Credenza code and no refresh tokens: re-running `client_credentials`
-is the standard OAuth equivalent of refreshing for a confidential client. The cost is
-one `/authn/token` POST per robot every 24 minutes at default settings, far below the
-per-client rate limit of 30 per minute. The renewal logic lives in deriva-py, so every
+is the standard OAuth equivalent of refreshing for a confidential client. With
+`add-robot`'s defaults the cost is one `/authn/token` POST per robot about every 19
+hours (80% of 24 hours). The renewal logic lives in deriva-py, so every
 `DerivaBinding`-based daemon (`ErmrestCatalog`, `PollingErmrestCatalog`, `HatracStore`)
 gets it by changing its credential file, not its code (Section 6.3).
 
 Robot clients use the server's default absolute lifetime (24 hours), like any other
-client; `add-robot` sets no robot-specific value. Renewal makes the value irrelevant
-to the robot's own operation. What it does bound is how long an already-issued token
-keeps working after the robot's client is disabled or its secret rotated (Section
-3.8), how long a stolen token can be kept alive by use, and how long a keychain token
-from `service-login` lasts for bag fetches (Section 6.3). A deployment that wants a
-tighter window passes `--absolute-lifetime`.
+client, and `add-robot` sets their idle TTL equal to it. A robot's session therefore
+lasts exactly its absolute lifetime, regardless of the robot's activity; the
+server's 30-minute default idle TTL, which suits interactive use, plays no part.
+`expires_in` then reports the full lifetime, so the robot renews about every 19 hours
+and has about 5 hours of margin (step 5) for an outage or a rotation in progress. A
+deployment that wants shorter sessions passes `--absolute-lifetime`: a robot's session
+lasts whatever value is given, and the idle TTL follows it.
+
+The trade-off of the long idle TTL: a stolen token that is not used lives up to the
+absolute lifetime rather than 30 minutes. A stolen token that is used was already
+bounded only by the absolute lifetime, so the difference is small. The absolute
+lifetime also bounds how long an already-issued token keeps working after the robot's
+client is disabled or its secret rotated (Section 3.8), and how long a keychain token
+from `service-login` lasts for bag fetches (Section 6.3).
 
 The alternatives of one very long-lived token and of refresh tokens for
 `client_credentials` are rejected in Sections 4.5 and 4.6.
@@ -891,9 +902,10 @@ backend, `CLIENT_REGISTRY_RELOAD_INTERVAL=1`):
 7. After `pip install -e .`, confirm `credenza-manage` is on `PATH` and runnable
    without an explicit `bin/` path prefix.
 8. `credenza-manage add-robot robot-test localhost:PORT --token-url <dev token URL>
-   --deriva-cred robot.cred --check` -- confirm the check prints the robot's identity
-   and that `robot.cred` holds a `client-credentials` entry with the secret inline
-   and mode 0600. Repeat with `--secret-file robot.secret` and confirm the entry names
+   --deriva-cred robot.cred --check` -- confirm the check prints the robot's identity,
+   that `robot.cred` holds a `client-credentials` entry with the secret inline and
+   mode 0600, and that `list` shows the robot's idle TTL equal to its absolute
+   lifetime. Repeat with `--secret-file robot.secret` and confirm the entry names
    the file instead. Repeat with `--export robot.bundle` and confirm only the bundle is
    written.
 9. `credenza-manage secret robot-test random --deriva-cred robot.cred` -- confirm the
@@ -1015,12 +1027,10 @@ What is missing is renewal (Section 3.7). The changes:
    `client-credentials`, `install-robot`, and the keychain left untouched by the
    renewing credential and `install-robot`.
 
-Known limitation: a keychain token from `service-login` is not renewed. It ends when
-it reaches the client's absolute lifetime (24 hours at the server default) or goes
-unused for the client's idle TTL (30 minutes at the server default), whichever comes
-first, so `service-login` must be re-run before bag fetches that follow either -- in
-practice, every 24 hours for an account that fetches regularly, and before any fetch
-after a quiet spell. A client whose bag fetches are sporadic can be given a longer
-idle TTL (`--max-session-ttl`, up to its absolute lifetime); the robot's own renewal
-schedule follows `expires_in` and adapts. A fetch that runs longer than the token's
-remaining lifetime fails partway.
+Known limitation: a keychain token from `service-login` is not renewed, so
+`service-login` must be re-run before the token's lifetime runs out. For a client set
+up with `add-robot` that is every 24 hours at the server default (its idle TTL equals
+its absolute lifetime). For a client left at the server's 30-minute default idle TTL,
+the token also ends after 30 minutes unused, so `service-login` must be re-run before
+any fetch after a quiet spell. A fetch that runs longer than the token's remaining
+lifetime fails partway.
