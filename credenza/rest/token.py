@@ -231,6 +231,15 @@ def _handle_client_credentials_grant(proof_ctx: ProofContext,
                                               MAX_ABSOLUTE_SESSION_LIFETIME_SECONDS)
     absolute_ttl = clamp_ttl(absolute_ceiling, client_rec.absolute_session_lifetime_seconds)
 
+    # A session never outlives its absolute lifetime, so its idle TTL, and the
+    # expires_in reported to the client, must not be longer. Otherwise a client that
+    # renews on expires_in would present a token the session store has already ended
+    # (an idle TTL above the ceiling, or a registry entry whose absolute lifetime is
+    # shorter than its idle TTL).
+    ttl_clamped_to_absolute = ttl > absolute_ttl
+    if ttl_clamped_to_absolute:
+        ttl = absolute_ttl
+
     # Non-blocking signal for review: flag configurations granting an unusually long
     # M2M session lifetime, without stopping the issuance itself.
     long_lifetime_threshold = current_app.config.get("LONG_ABSOLUTE_LIFETIME_AUDIT_THRESHOLD_SECONDS",
@@ -274,7 +283,8 @@ def _handle_client_credentials_grant(proof_ctx: ProofContext,
         resources=resources,
         scopes=scopes,
         ttl=ttl,
-        absolute_ttl=absolute_ttl
+        absolute_ttl=absolute_ttl,
+        **({"ttl_clamped_to_absolute": True} if ttl_clamped_to_absolute else {}),
     )
 
     return jsonify({"access_token": skey,

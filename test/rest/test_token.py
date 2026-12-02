@@ -11,6 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+import dataclasses
 import logging
 import time
 import pytest
@@ -589,6 +590,52 @@ def test_client_credentials_normal_lifetime_no_long_lifetime_audit_event(caplog,
     events = [r.msg["event"] for r in caplog.records if isinstance(r.msg, dict) and "event" in r.msg]
     assert "token_issued_long_absolute_lifetime" not in events
     assert "token_issued" in events
+
+
+def _issue_with_lifetimes(app, caplog, client_id, *, idle, absolute, ceiling=None):
+    """Issue a client_credentials token for a client with the given lifetimes; return
+    (response JSON, session, token_issued audit record)."""
+    subj = Subject(provider="client_secret", subject_id=client_id)
+    adapter = StubAdapter(result=AdapterResult(subject=subj, additional_claims={}, auth_context={}))
+    client = make_client_record(client_id, allowed_resources=["urn:svc:r1"], default_resources=["urn:svc:r1"],
+                                adapter_instance=adapter, absolute_session_lifetime_seconds=absolute)
+    client = dataclasses.replace(client, max_session_ttl_seconds=idle)
+    app.config["CLIENT_REGISTRY"] = ClientRegistry(version="1", clients={client_id: client})
+    app.config["IDP_CLAIM_MAPS"] = {}
+    if ceiling is not None:
+        app.config["MAX_ABSOLUTE_SESSION_LIFETIME_SECONDS"] = ceiling
+    with caplog.at_level(logging.INFO):
+        with app.test_client() as c:
+            resp = c.post("/token", data={"client_id": client_id,
+                                          "grant_type": token_mod.GrantType.CLIENT_CREDENTIALS.value})
+    assert resp.status_code == 200
+    body = resp.get_json()
+    _, session = app.config["SESSION_STORE"].get_active_session_by_session_key(body["access_token"])
+    [issued] = _audit_records(caplog, "token_issued")
+    return body, session, issued
+
+
+@pytest.mark.parametrize("idle, absolute, ceiling, expected", [
+    (88200, 88200, 86400, 86400),   # idle TTL above the server ceiling
+    (1800, 600, None, 600),         # registry entry with absolute lifetime below the idle TTL
+])
+def test_client_credentials_idle_ttl_clamped_to_absolute_lifetime(caplog, app, idle, absolute, ceiling, expected):
+    """expires_in never overstates a token's life: the idle TTL is clamped to the
+    (ceiling-clamped) absolute lifetime, and the clamp is recorded in token_issued."""
+    before = int(time.time())
+    body, session, issued = _issue_with_lifetimes(app, caplog, "svc-clamp", idle=idle, absolute=absolute,
+                                                  ceiling=ceiling)
+    assert body["expires_in"] == expected
+    assert session is not None and session.expires_at <= int(time.time()) + expected
+    assert session.expires_at >= before + expected
+    assert issued["ttl"] == expected and issued["absolute_ttl"] == expected
+    assert issued["ttl_clamped_to_absolute"] is True
+
+
+def test_client_credentials_idle_ttl_within_absolute_not_flagged(caplog, app):
+    body, _, issued = _issue_with_lifetimes(app, caplog, "svc-noclamp", idle=1800, absolute=86400)
+    assert body["expires_in"] == 1800
+    assert "ttl_clamped_to_absolute" not in issued
 
 
 def test_adapter_autherror_propagates(monkeypatch, app):
