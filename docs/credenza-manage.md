@@ -242,6 +242,13 @@ other `DerivaBinding`) becomes a renewing robot with no code change. Every write
 file in one step, so a reader never sees it half written. A file of another `version` is
 refused, not rewritten.
 
+The renewing credential revokes each token it replaces, so a long-running daemon holds
+one live session at a time. Its last token outlives the process unless the process
+revokes it: call the binding's `close()` when done (in a `finally:`, or a daemon's
+shutdown handler). A short script that skips this leaves a session behind until it
+expires. `close()` is safe on any binding: it revokes only a robot's token, never a
+person's login, and the binding stays usable.
+
 `robot add` sets up both sides in one step, on the host the robot runs on. With
 `--owner` it writes into the daemon's account, so it runs as root (see
 [Which account](#running-it)):
