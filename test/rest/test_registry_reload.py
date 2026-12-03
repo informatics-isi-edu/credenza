@@ -18,6 +18,7 @@ import base64
 import json
 import logging
 import os
+import sys
 import time
 
 import pytest
@@ -163,6 +164,39 @@ def test_invalid_file_keeps_last_good_and_reports_once(registry_app, caplog):
     assert "beta" in get_client_registry(app).clients
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="st_ctime is the creation time on Windows")
+def test_unreadable_file_retried_after_permission_fix(registry_app, caplog, monkeypatch):
+    """A file the server cannot read is retried once its mode, owner or SELinux label is
+    fixed, though its contents and mtime are unchanged: the fix changes only the ctime."""
+    app = registry_app
+    original = app.config["CLIENT_REGISTRY"]
+    write_registry(app.registry_path, {"alpha": client_spec(), "beta": client_spec()}, bump_ns=10**9)
+
+    def unreadable(path, missing_ok=True):
+        raise PermissionError(13, "Permission denied", path)
+
+    monkeypatch.setattr(helpers_mod, "load_client_registry", unreadable)
+    elapse(app)
+    with caplog.at_level(logging.INFO):
+        assert get_client_registry(app) is original
+    [failed] = audit_events(caplog, "client_registry_reload_failed")
+    assert failed["error_type"] == "PermissionError"
+
+    # the fix: readable again, and a metadata-only change to the file
+    monkeypatch.undo()
+    before = os.stat(app.registry_path)
+    deadline = time.monotonic() + 2
+    while os.stat(app.registry_path).st_ctime_ns == before.st_ctime_ns and time.monotonic() < deadline:
+        time.sleep(0.01)
+        os.chmod(app.registry_path, before.st_mode)
+    after = os.stat(app.registry_path)
+    assert after.st_ctime_ns != before.st_ctime_ns
+    assert (after.st_mtime_ns, after.st_size, after.st_ino) == (before.st_mtime_ns, before.st_size, before.st_ino)
+
+    elapse(app)
+    assert "beta" in get_client_registry(app).clients
+
+
 def test_invalid_client_spec_keeps_last_good(registry_app, caplog):
     """A file that parses but fails registry validation is treated like a bad file."""
     app = registry_app
@@ -200,8 +234,8 @@ def test_file_vanishing_mid_reload_keeps_last_good(registry_app, caplog, monkeyp
     """
     app = registry_app
     original = app.config["CLIENT_REGISTRY"]
-    mtime, size, inode = app.config["_CLIENT_REGISTRY_STAMP"]
-    changed = (mtime + 10**9, size, inode)
+    mtime, size, inode, ctime = app.config["_CLIENT_REGISTRY_STAMP"]
+    changed = (mtime + 10**9, size, inode, ctime)
     monkeypatch.setattr(helpers_mod, "client_registry_stamp", lambda path: changed)
     app.registry_path.unlink()
     elapse(app)

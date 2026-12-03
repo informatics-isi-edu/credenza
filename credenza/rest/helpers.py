@@ -88,19 +88,24 @@ def parse_reload_interval(value) -> float:
 
 
 def client_registry_stamp(path: str) -> Optional[tuple]:
-    """Return what identifies a version of the registry file -- (mtime_ns, size, inode)
-    -- or None if it cannot be stat'ed.
+    """Return what identifies a version of the registry file -- (mtime_ns, size, inode,
+    ctime_ns) -- or None if it cannot be stat'ed.
 
     The mtime alone can miss a change: a writer that rewrites the file in place twice
     within one timestamp tick (coarse filesystem timestamps) leaves the mtime unchanged.
     The size and inode catch most such rewrites, and an atomic replace (as
     credenza-manage does) always changes the inode.
+
+    The ctime covers a fix that leaves the contents alone. A file that failed to load
+    because the server could not read it (its mode, owner or SELinux label) is retried
+    only when the stamp changes, and chmod, chown and restorecon change only the ctime.
+    On Windows st_ctime is the creation time, so there such a fix is not seen.
     """
     try:
         st = os.stat(path)
     except OSError:
         return None
-    return st.st_mtime_ns, st.st_size, st.st_ino
+    return st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns
 
 
 def get_client_registry(app) -> ClientRegistry:
@@ -113,7 +118,7 @@ def get_client_registry(app) -> ClientRegistry:
     Reloading is opt-in: with CLIENT_REGISTRY_RELOAD_INTERVAL unset or 0 this returns
     the registry loaded at startup. When it is set, the registry file is stat'ed at
     most once per interval (process-wide, not per request) and reloaded through
-    load_client_registry() whenever its stamp (mtime, size, inode) differs from the
+    load_client_registry() whenever its stamp (mtime, size, inode, ctime) differs from the
     last one seen. A file that fails to load, including one that disappears between the
     check and the load, is reported once per change and the last good registry keeps
     serving.

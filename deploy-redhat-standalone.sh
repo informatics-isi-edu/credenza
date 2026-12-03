@@ -174,14 +174,17 @@ sed -e "s/localhost/$(hostname)/" \
     || install -o root -g apache -m u=rw,og=r -T "${TMP_OIDC}" /home/credenza/config/oidc_idp_profiles.json \
     || error Failed to deploy /home/credenza/config/oidc_idp_profiles.json
 
-# set minimal permissions for SE-Linux sandboxed WSGI daemon
+# set minimal permissions for SE-Linux sandboxed WSGI daemon. The directories are labeled
+# too, not just their contents: a file created in them (credenza-manage writes the client
+# registry to a temporary file and renames it into place) takes the directory's label, not
+# the one registered here, until the next restorecon.
 idempotent_semanage_add \
     httpd_sys_content_t \
-    '/home/credenza/config/.*'
+    '/home/credenza/config(/.*)?'
 
 idempotent_semanage_add \
     httpd_sys_content_t \
-    '/home/credenza/secrets/.*'
+    '/home/credenza/secrets(/.*)?'
 
 # Session encryption key. Generate one only when this run also created the database, the one
 # state in which no encrypted session data can exist yet. If the database was already present,

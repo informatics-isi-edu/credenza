@@ -519,7 +519,7 @@ def get_client_registry(app) -> ClientRegistry:
         app.config["_CLIENT_REGISTRY_CHECKED_AT"] = now
 
         path = app.config.get("CLIENT_REGISTRY_FILE", "config/client_registry.json")
-        stamp = client_registry_stamp(path)           # (st_mtime_ns, st_size, st_ino)
+        stamp = client_registry_stamp(path)           # (st_mtime_ns, st_size, st_ino, st_ctime_ns)
         if stamp is None or stamp == app.config.get("_CLIENT_REGISTRY_STAMP"):
             return app.config.get("CLIENT_REGISTRY")
         app.config["_CLIENT_REGISTRY_STAMP"] = stamp  # a bad file is reported once
@@ -539,7 +539,10 @@ def get_client_registry(app) -> ClientRegistry:
 The stamp is compared for any difference, not for a newer mtime, so restoring an older
 `.bak` also reloads. The stamp is recorded before the load, so a file that fails to
 load (including one that vanishes between the check and the load) is reported once per
-change, not at every interval, and retried when it changes again. The lock is taken
+change, not at every interval, and retried when it changes again. The ctime is part of
+the stamp so that fixing a file the server could not read (`chmod`, `chown`,
+`restorecon`), which leaves its contents and mtime alone, also counts as a change. The
+lock is taken
 without blocking: while one thread reloads, requests keep the current registry. Since
 the reload runs inside a request, both audit events also carry that request's
 `client_ip` and `user_agent`. The interval must be a finite, non-negative number;

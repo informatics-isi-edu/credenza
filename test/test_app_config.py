@@ -158,7 +158,7 @@ def test_client_registry_reload_interval_and_startup_stamp(config_root, monkeypa
     app = load(monkeypatch, CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL="2")
     assert app.config["CLIENT_REGISTRY_RELOAD_INTERVAL"] == 2.0
     st = os.stat(registry)
-    assert app.config["_CLIENT_REGISTRY_STAMP"] == (st.st_mtime_ns, st.st_size, st.st_ino)
+    assert app.config["_CLIENT_REGISTRY_STAMP"] == (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
 
 
 @pytest.mark.parametrize("value", ["soon", "-1", "NaN", "Infinity", "-Infinity", "true", "[1]"])
