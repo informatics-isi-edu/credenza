@@ -351,15 +351,45 @@ def test_list(run, registry):
     code, out, _ = run("client", "list")
     assert code == 0
     lines = out.splitlines()
-    assert lines[0].split() == ["client_id", "kind", "auth", "enabled", "realm", "created_at",
+    assert lines[0].split() == ["client_id", "auth", "grants", "enabled", "created_at",
                                 "secret_rotated_at", "idle_ttl", "absolute_lifetime", "claims"]
     alpha = lines[1].split()
-    assert alpha[:5] == ["alpha", "-", "client_secret", "yes", "-"]
-    assert alpha[7:] == ["600", "-", "groups,roles"]
+    assert alpha[:4] == ["alpha", "client_secret", "client_credentials", "yes"]
+    assert alpha[6:] == ["600", "-", "groups,roles"]
     beta = lines[2].split()
-    assert beta[0] == "beta" and beta[3] == "no" and beta[9] == "-"
+    assert beta[0] == "beta" and beta[3] == "no" and beta[8] == "-"
     gamma = lines[3].split()
-    assert gamma[2] == "public" and gamma[6] == "-"  # no secret, so no secret_rotated_at
+    assert gamma[1:3] == ["public", "device_code"] and gamma[5] == "-"  # no secret, so no secret_rotated_at
+
+
+def test_list_long(run, registry):
+    """--long adds realm and description, the description last and on one line."""
+    run("client", "add", "alpha", "--realm", "shared", "--desc", "Nightly\n  ingest  job")
+    run("client", "add", "beta")
+    code, out, _ = run("client", "list", "--long")
+    assert code == 0
+    lines = out.splitlines()
+    assert lines[0].split()[-3:] == ["claims", "realm", "desc"]
+    assert lines[1].split()[-4:] == ["shared", "Nightly", "ingest", "job"]
+    assert lines[1].endswith("Nightly ingest job")
+    assert lines[2].split()[-2:] == ["-", "-"]
+
+
+def test_list_grants(run, registry):
+    """Grants show by short name whatever form the registry holds."""
+    registry.write_text(json.dumps({"version": "1", "clients": {
+        "app": {"public": True, "allowed_grant_types": ["authorization_code",
+                                                        "urn:ietf:params:oauth:grant-type:token-exchange"]},
+        "bot": {"adapter": {"name": "client_secret", "client_secret_hash": "x"},
+                "allowed_grant_types": ["client_credentials"]},
+        "bare": {"public": True},
+        "odd": {"public": True, "allowed_grant_types": ["password"]},
+    }}), encoding="utf-8")
+    code, out, _ = run("client", "list")
+    assert code == 0
+    grants = {line.split()[0]: line.split()[2] for line in out.splitlines()[1:]}
+    assert grants == {"app": "authorization_code,token_exchange", "bot": "client_credentials",
+                      "bare": "-", "odd": "password"}
 
 
 def test_show_redacts_secrets(run, registry):
@@ -1593,7 +1623,7 @@ def test_robot_add_inline(run, registry, tmp_path):
                          "--claims", '{"roles":["curator"]}')
     assert code == 0 and out == ""
     entry = read(registry)["clients"]["robot1"]
-    assert entry["kind"] == "robot"
+    assert "kind" not in entry
     assert entry["max_session_ttl_seconds"] == entry["absolute_session_lifetime_seconds"] == 86400
     assert entry["allowed_grant_types"] == ["client_credentials"]
     cc = robot_cc(cred)
@@ -1605,7 +1635,7 @@ def test_robot_add_inline(run, registry, tmp_path):
     if sys.platform != "win32":
         assert stat.S_IMODE(os.stat(cred).st_mode) == 0o600
     _, out, _ = run("client", "list")
-    assert out.splitlines()[1].split()[:3] == ["robot1", "robot", "client_secret"]
+    assert out.splitlines()[1].split()[:3] == ["robot1", "client_secret", "client_credentials"]
 
 
 def test_robot_add_secret_out(run, registry, tmp_path):

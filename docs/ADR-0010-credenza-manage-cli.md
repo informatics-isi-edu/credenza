@@ -224,8 +224,8 @@ used only to validate, described next.
   POSIX only; Credenza does not run on Windows.
 - The CLI records operator-metadata fields on the entries it touches: `created_at`
   (set by `client add` and `robot add`), `secret_rotated_at` (set when a secret is
-  created or rotated, for clients that have one), both ISO 8601 UTC, and
-  `"kind": "robot"` (set by `robot add`). `load_client_registry()` reads only the keys
+  created or rotated, for clients that have one), both ISO 8601 UTC.
+  `load_client_registry()` reads only the keys
   it knows and ignores the rest, so these fields need no server change and do not
   enter the client fingerprint. Entries created by hand simply lack them.
 
@@ -331,9 +331,10 @@ credenza-manage client unset-claim <client_id> <key>
       client set-claim test-admin roles '["admin","curator"]'
 
 credenza-manage client list
-    One row per client: client_id, kind, auth (adapter, or public), enabled, realm,
-    created_at, secret_rotated_at, idle TTL, absolute lifetime, and the
-    additional_claims keys. Fields the entry lacks print as "-".
+    One row per client: client_id, auth (adapter, or public), grants (short names),
+    enabled, created_at, secret_rotated_at, idle TTL, absolute lifetime, and the
+    additional_claims keys; --long (-l) adds realm and desc. Fields the entry lacks
+    print as "-".
 
 credenza-manage client show <client_id>
     The full entry. A secret hash shows as "<hash present>", a plaintext secret as
@@ -363,7 +364,7 @@ credenza-manage robot add <client_id> <hostname>
       1. Create the client with robot defaults: allowed_grant_types=
          ["client_credentials"], the client_secret adapter, an idle TTL equal to the
          absolute lifetime (so a session lasts its full lifetime regardless of the
-         robot's activity; Section 3.7), and "kind": "robot" (Section 3.2).
+         robot's activity; Section 3.7).
       2. Generate the secret. It is never printed.
       3. Write the robot's entry for <hostname> into the deriva-py client-credentials
          file (Section 6.3), with the secret inline; other hosts in the file are kept.

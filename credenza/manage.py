@@ -115,7 +115,7 @@ FIELD_TYPES = {
 }
 SETTABLE_FIELDS = tuple(FIELD_TYPES)
 # operator metadata this tool maintains (ignored by the server)
-METADATA_FIELDS = ("created_at", "secret_rotated_at", "kind")
+METADATA_FIELDS = ("created_at", "secret_rotated_at")
 DEFAULT_COOKIE_NAME = env_config.DEFAULT_COOKIE_NAME
 TOKEN_REQUEST_TIMEOUT = 30
 
@@ -1150,11 +1150,28 @@ def _claim_keys(entry: dict) -> str:
     return ",".join(sorted(claims)) if isinstance(claims, dict) and claims else "-"
 
 
+def _grants(entry: dict) -> str:
+    """The entry's grant types by short name, comma-separated; a grant the tool does not
+    know is shown as written."""
+    grants = entry.get("allowed_grant_types")
+    names = []
+    for item in grants if isinstance(grants, list) else []:
+        try:
+            grant = GrantType(str(item).strip())
+        except ValueError:
+            grant = None
+        names.append(next((name for name, g in SUPPORTED_GRANT_TYPES.items() if g == grant), str(item)))
+    return ",".join(names) or "-"
+
+
 def cmd_list(args) -> int:
     path = registry_path(args)
     doc = load_document(path)
-    header = ["client_id", "kind", "auth", "enabled", "realm", "created_at", "secret_rotated_at",
+    header = ["client_id", "auth", "grants", "enabled", "created_at", "secret_rotated_at",
               "idle_ttl", "absolute_lifetime", "claims"]
+    if args.long:
+        # desc last: it is free text, so it cannot push the other columns out of line
+        header += ["realm", "desc"]
     rows = []
     for client_id, entry in sorted(doc["clients"].items()):
         entry = entry if isinstance(entry, dict) else {}
@@ -1163,18 +1180,20 @@ def cmd_list(args) -> int:
             value = entry.get(key)
             return "-" if value is None else str(value)
 
-        rows.append([
+        row = [
             client_id,
-            field("kind"),
             "public" if entry.get("public") else (adapter_name(entry) or "-"),
+            _grants(entry),
             "yes" if entry.get("enabled", True) else "no",
-            field("realm"),
             field("created_at"),
             field("secret_rotated_at"),
             field("max_session_ttl_seconds"),
             field("absolute_session_lifetime_seconds"),
             _claim_keys(entry),
-        ])
+        ]
+        if args.long:
+            row += [field("realm"), " ".join(field("desc").split())]
+        rows.append(row)
     widths = [max(len(r[i]) for r in [header] + rows) for i in range(len(header))]
     for row in [header] + rows:
         print("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip())
@@ -1498,7 +1517,6 @@ def cmd_mint(args) -> int:
 
 # robot: long-running daemons that renew their own tokens (ADR-0010 Section 3.7)
 
-ROBOT_KIND = "robot"
 EXPORT_BUNDLE_VERSION = 1
 CLIENT_CREDENTIALS_KEY = "client-credentials"
 DEFAULT_CHECK_TIMEOUT = 10.0
@@ -1701,7 +1719,6 @@ def cmd_robot_add(args) -> int:
         entry["desc"] = args.desc
     if args.realm is not None:
         entry["realm"] = args.realm
-    entry["kind"] = ROBOT_KIND
     entry["adapter"] = {"name": CLIENT_SECRET_ADAPTER, "client_secret_hash": hash_secret(secret)}
     entry["allowed_grant_types"] = ["client_credentials"]
     entry["allowed_resources"] = resources
@@ -2142,7 +2159,7 @@ def build_parser() -> argparse.ArgumentParser:
                           help="public client: no adapter and no secret (device or authorization code flows)"
                                + ("" if adding else "; removes the adapter"))
         auth.add_argument("--adapter", metavar="NAME",
-                          help=f"authentication adapter, e.g. client_secret, aws_presigned"
+                          help="authentication adapter, e.g. client_secret, aws_presigned"
                                + (f" (default: {CLIENT_SECRET_ADAPTER})" if adding else
                                   "; replaces the adapter block"))
         auth.add_argument("--adapter-config", metavar="JSON",
@@ -2174,6 +2191,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("client_id")
 
     p = action(clients, "list", "list clients", func=cmd_list, uses_registry=True)
+    p.add_argument("-l", "--long", action="store_true",
+                   help="also show each client's realm (- when the server derives it) and description")
 
     p = action(clients, "show", "show a client's entry, secrets redacted", func=cmd_show, uses_registry=True)
     p.add_argument("client_id")

@@ -241,7 +241,8 @@ sudo credenza-manage robot add curation-bot catalog.example.org \
   absolute lifetime of the server's ceiling (86400 s unless raised; `--absolute-lifetime`
   sets another). Its idle TTL equals that lifetime, so its sessions last the full
   lifetime however busy or quiet the robot is; it renews about every 19 hours at the
-  default. `client list` shows it as kind `robot`.
+  default. In `client list` it is the `client_credentials` client whose `idle_ttl` equals
+  its `absolute_lifetime`.
 - The secret is generated and never printed. It goes into the host's entry in the
   daemon's client-credentials file (`~/.deriva/client-credentials.json` of `--owner`, or
   `--client-credentials-file PATH`), inline by default; other hosts in the file are kept.
@@ -481,10 +482,11 @@ plaintext secret:
 
 ### Looking at the Registry
 
-`client list` shows one row per client: kind (reserved for robot clients; `-` for
-others), authentication (`client_secret`, `aws_presigned` or `public`), enabled, realm,
-creation and secret-rotation times (for clients the tool created), lifetimes and claim
-keys. `client show <client_id>` prints the full
+`client list` shows one row per client: authentication (`client_secret`, `aws_presigned`
+or `public`), grant types by short name, enabled, creation and secret-rotation times (for
+clients the tool created), lifetimes and claim keys. `client list --long` (`-l`) adds the
+realm (`-` when the server derives it, one realm per client) and the description.
+`client show <client_id>` prints the full
 entry with secrets replaced by markers; a plaintext secret is marked as such, since one
 in the registry is worth replacing with `client rotate-secret`.
 
