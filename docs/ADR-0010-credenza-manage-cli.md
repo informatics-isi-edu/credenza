@@ -794,8 +794,9 @@ Limits:
   the known inefficient key scan. Fine for an occasional operator action, not for a
   scripted loop.
 - **Server privileges.** The commands need the server's configuration and store
-  credentials, so in practice run as root or the Credenza service account on the
-  Credenza host -- the privilege level revocation should require. Unlike the rest of
+  credentials, so they run as the Credenza service account on the Credenza host (a
+  PostgreSQL store with peer authentication admits no other account, root included) --
+  the privilege level revocation should require. Unlike the rest of
   `credenza-manage`, they touch the session store, not only the registry file
   (Section 5.3).
 

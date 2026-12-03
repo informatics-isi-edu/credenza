@@ -37,6 +37,18 @@ default resource. Run it as the server is run (on the Credenza host, from the se
 working directory) and these match the server's; elsewhere, pass `--registry` and
 `--cookie-name`, and set the others as the server has them.
 
+**Which account:** On the Credenza host, run the tool as the account the server runs as
+(`sudo -i -u credenza`, say), from the server's working directory. That account can
+write the registry, read the session encryption key, and reach the session store with
+the server's credentials; a PostgreSQL store using peer authentication admits no other
+account, root included. Only commands that write into another account's files need root:
+`robot add --owner` and `client rotate-secret --client-credentials-file` for a robot's
+file. Run those from a root shell in the same directory. Avoid `sudo credenza-manage`:
+sudo resets `PATH` to its `secure_path`, which often leaves out the directory the
+command was installed into (`/usr/local/bin` for a system-wide pip install on RHEL), and
+`sudo -u` keeps the caller's directory, where the server's configuration may not be
+found. `python3 -m credenza.manage` works wherever the package can be imported.
+
 **Which registry file:** `--registry PATH` names the file. Without it, the command uses
 `CREDENZA_CLIENT_REGISTRY_FILE` from the server's configuration, and then
 `config/client_registry.json`; a relative path is resolved against the current
@@ -164,7 +176,7 @@ server ignores it and treats the request as anonymous.
 
 Credential and cookie files are written with mode 0600 (never readable by others, even
 while being written), and an existing file keeps its other entries and, when the tool
-runs as root, its owner, so that minting into a service account's file with `sudo` does
+runs as root, its owner, so that minting into a service account's file as root does
 not take the file away from that account. A file the tool creates is the running user's;
 `--owner USER` (as root) gives it, and any directories created for it, to that account
 instead. The credential file is rewritten in place under an exclusive lock on the file
@@ -230,10 +242,12 @@ other `DerivaBinding`) becomes a renewing robot with no code change. Every write
 file in one step, so a reader never sees it half written. A file of another `version` is
 refused, not rewritten.
 
-`robot add` sets up both sides in one step, on the host the robot runs on:
+`robot add` sets up both sides in one step, on the host the robot runs on. With
+`--owner` it writes into the daemon's account, so it runs as root (see
+[Which account](#running-it)):
 
 ```sh
-sudo credenza-manage robot add curation-bot catalog.example.org \
+credenza-manage robot add curation-bot catalog.example.org \
     --owner curbot --claims '{"roles": ["curator"]}' --check
 ```
 
@@ -269,10 +283,11 @@ own), which puts the entry in that account's `~/.deriva/client-credentials.json`
 so move it as you would the secret.
 
 To rotate a robot's secret, point `client rotate-secret` at where the robot reads it;
-the new secret is then written there and not printed:
+the new secret is then written there and not printed. Writing into the daemon's
+client-credentials file needs root, as for `robot add --owner`:
 
 ```sh
-sudo credenza-manage client rotate-secret curation-bot --client-credentials-file ~curbot/.deriva/client-credentials.json
+credenza-manage client rotate-secret curation-bot --client-credentials-file ~curbot/.deriva/client-credentials.json
 credenza-manage client rotate-secret curation-bot --secret-out /run/secrets/curation-bot
 credenza-manage client rotate-secret curation-bot --export cb.bundle --hostname catalog.example.org
 ```
@@ -423,9 +438,9 @@ sessions, reading the server's session store directly. Each command takes one se
 ```sh
 credenza-manage session list --client curation-bot                # type, identity, age, last activity, expiry
 credenza-manage session list --identity https://sts.nih.gov/abc123
-sudo credenza-manage session revoke --identity https://sts.nih.gov/abc123
-sudo credenza-manage session revoke --session 3c774e40-d188-4c7d-8322-cd51933c31cc
-sudo credenza-manage client disable curation-bot --revoke-sessions
+credenza-manage session revoke --identity https://sts.nih.gov/abc123
+credenza-manage session revoke --session 3c774e40-d188-4c7d-8322-cd51933c31cc
+credenza-manage client disable curation-bot --revoke-sessions
 ```
 
 - `session list` shows the live sessions, oldest first: type, identity, the client each
@@ -455,8 +470,8 @@ sudo credenza-manage client disable curation-bot --revoke-sessions
 
 The store is opened from the server's configuration (`CREDENZA_STORAGE_BACKEND` and its
 URL and credentials, `CREDENZA_ENCRYPT_SESSION_DATA` and the encryption key), so these
-commands need the access the server itself has; in practice run them as root or the
-Credenza account. The Memory backend lives inside the server process and is refused:
+commands need the access the server itself has: run them as the server's account (see
+[Which account](#running-it)). The Memory backend lives inside the server process and is refused:
 only a restart ends its sessions. Records are read without ever being changed: if none
 can be read, the encryption setting or key is not the server's, and the command stops
 without touching anything.
