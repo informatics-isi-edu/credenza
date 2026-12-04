@@ -41,6 +41,7 @@ critical to distinguish the two planes, because PKCE, codes, state, and nonce ex
 *independently* on each:
 
 ```mermaid
+%%{init: {"theme": "default"}}%%
 flowchart LR
     C["Client<br/>(browser / device)"]
     Z["Credenza<br/>(AS + RP broker)"]
@@ -112,18 +113,20 @@ Those queries run as the user, with the new Credenza session key, so the provide
 deferred augmentation (Sec. 3.3):
 
 ```json
-"session_augmentation_provider": "credenza.api.session.augmentation.deriva_provider:RasDerivaErmrestSessionAugmentationProvider",
-"session_augmentation_params": {
-  "defer_augmentation": true,
-  "ermrest_role_queries": [
-    {
-      "name": "assigned_roles",
-      "url": "https://<host>/ermrest/catalog/1/attribute/public:ERMrest_Client_role/ERMrest_Client={client_id}/public:role/Manual_Assume=false/Name,Description",
-      "claim": "roles",
-      "id": "tag:<host>,2026:role/{Name}",
-      "display_name": "{Description}"
-    }
-  ]
+{
+  "session_augmentation_provider": "credenza.api.session.augmentation.deriva_provider:RasDerivaErmrestSessionAugmentationProvider",
+  "session_augmentation_params": {
+    "defer_augmentation": true,
+    "ermrest_role_queries": [
+      {
+        "name": "assigned_roles",
+        "url": "https://<host>/ermrest/catalog/1/attribute/public:ERMrest_Client_role/ERMrest_Client={client_id}/public:role/Manual_Assume=false/Name,Description",
+        "claim": "roles",
+        "id": "tag:<host>,2026:role/{Name}",
+        "display_name": "{Description}"
+      }
+    ]
+  }
 }
 ```
 
@@ -165,6 +168,7 @@ OIDC login. They differ only at the entry point (Sec. 3.2) and at session delive
 **(A1) Legacy session-cookie login (primary / under test):**
 
 ```mermaid
+%%{init: {"theme": "default"}}%%
 sequenceDiagram
     autonumber
     participant C as Browser (webauthn consumer, e.g. DERIVA)
@@ -191,6 +195,7 @@ sequenceDiagram
 **(A2) OAuth 2.1 Authorization Code + PKCE (OAuth-native clients):**
 
 ```mermaid
+%%{init: {"theme": "default"}}%%
 sequenceDiagram
     autonumber
     participant C as Client (browser)
@@ -451,6 +456,7 @@ device grant on top of the same upstream RAS OIDC login.
 ### 4.1 Sequence
 
 ```mermaid
+%%{init: {"theme": "default"}}%%
 sequenceDiagram
     autonumber
     participant D as Device / CLI
@@ -615,7 +621,8 @@ On success the device flow record is deleted and the session key is returned:
 
 ### 4.5 `GET /session` excerpt (device / DEVICE session)
 
-> _`GET /session` response for a `nih-ras` DEVICE session._
+> _`GET /session` response for a `nih-ras` DEVICE session. Captured before the realm set
+> `session_max_lifetime.device`, so it shows the 14-day default lifetime (Sec. 4.3)._
 
 ```json
 {
@@ -666,7 +673,7 @@ the identity model that `GET /session` and `POST /introspect` render (Sec. 3.6).
 
 ```json
 {
-  "access_token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiIsImtpZCI6Ik5JSC1BVVRILUdMT0JBTC1TSUdOLVNURy0wMk5PVjIxIn0.eyJpc3MiOiJodHRwczovL3N0c3N0Zy5uaWguZ292IiwiaWF0IjoxNzgxMTUyNDYxLCJhdWQiOiIxMTExMTExMS0xMTExLTExMTEtMTExMS0xMTExMTExMTExMTEiLCJleHAiOjE3ODExNTQyNjEsInNjb3BlIjoib3BlbmlkIGVtYWlsIHByb2ZpbGUgZmVkZXJhdGVkX2lkZW50aXRpZXNfaWFsMiIsImp0aSI6IkVYQU1QTEUtSlRJLTAwMDAiLCJ0eG4iOiJFWEFNUExFLVRYTi0wMDAwIn0.SIGNATURE-REMOVED-FOR-PUBLICATION-not-a-valid-jwt-signature",
+  "access_token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiIs...(RAS-signed JWT, truncated)",
   "userinfo": {
     "sub": "EXAMPLE-RAS-SUBJECT-0000",
     "aud": "11111111-1111-1111-1111-111111111111",
@@ -712,7 +719,7 @@ the identity model that `GET /session` and `POST /introspect` render (Sec. 3.6).
   "_allowed_resources": [
     "urn:deriva:rest:service:all"
   ],
-  "id_token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiIsImtpZCI6Ik5JSC1BVVRILUdMT0JBTC1TSUdOLVNURy0wMk5PVjIxIn0.eyJzdWIiOiJFWEFNUExFLVJBUy1TVUJKRUNULTAwMDAiLCJhdWQiOiIxMTExMTExMS0xMTExLTExMTEtMTExMS0xMTExMTExMTExMTEiLCJjX2hhc2giOiJFWEFNUExFLUNIQVNILTAwMDAiLCJhY3IiOiJodHRwczovL3N0c3N0Zy5uaWguZ292L2Fzc3VyYW5jZS9hYWwvMiBodHRwczovL3N0c3N0Zy5uaWguZ292L2Fzc3VyYW5jZS9pYWwvMiIsImF6cCI6IjExMTExMTExLTExMTEtMTExMS0xMTExLTExMTExMTExMTExMSIsImF1dGhfdGltZSI6MTc4MTE1MDkyMSwiaXNzIjoiaHR0cHM6Ly9zdHNzdGcubmloLmdvdiIsImV4cCI6MTc4MjQ0NjkyMSwiaWF0IjoxNzgxMTUwOTIxLCJub25jZSI6IkVYQU1QTEUtTk9OQ0UtMDAwMCJ9.SIGNATURE-REMOVED-FOR-PUBLICATION-not-a-valid-jwt-signature",
+  "id_token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiIs...(RAS-signed JWT, truncated)",
   "refresh_token": "22222222-2222-2222-2222-222222222222",
   "scopes": "openid email profile federated_identities_ial2",
   "session_ttl": 3600,
