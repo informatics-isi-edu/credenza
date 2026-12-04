@@ -14,6 +14,15 @@ authorization platform. It enforces audience isolation and token
 lifecycle control while delegating identity authentication and user
 policy to upstream OpenID Providers.
 
+**Session brokering.** Upstream IDP tokens (access, refresh, id) are held
+server-side in the session record (encrypted at rest) and are never
+returned to clients. The credential a client receives and presents to
+resource servers is always an **opaque, Credenza-issued session key**,
+never an upstream token. Resource servers authenticate by introspecting
+Credenza, not the upstream IDP. This indirection lets Credenza rotate or
+revoke sessions independently of upstream token lifetimes and prevents an
+upstream token from being replayed against the IDP's own APIs.
+
 This document describes the security boundaries, assumptions, and
 operational controls for Credenza.
 
@@ -65,7 +74,10 @@ An attacker obtains a bearer token and attempts unauthorized use.
 -   Short to medium TTLs.
 -   Derived tokens have shorter TTLs than primary sessions.
 -   Introspection required for validation.
--   Revocation enforced centrally.
+-   Revocation enforced centrally. A token may be revoked only by the client it was
+    issued to (RFC 7009), so a token that leaks to another client cannot be used by
+    that client to end someone else's session; tokens recording no issuing client
+    (browser logins) are revocable by any registered client presenting them.
 
 Operational recommendations:
 
@@ -100,7 +112,10 @@ High-rate introspection or unauthorized introspection.
 
 ### Mitigation
 
--   Client authentication required for introspection (RFC 7662).
+-   Client authentication required for introspection (RFC 7662): only confidential
+    clients may introspect. Public and unregistered clients are refused with 401, since
+    a public client_id is not a secret and accepting one would make introspection
+    anonymous.
 -   `allowed_introspection_resources` per-client gating: a client may only introspect tokens that carry at least one matching resource, preventing cross-service token inspection.
 -   Rate limiting recommended.
 -   Callers (resource servers) should cache positive introspection results short-term to reduce load.

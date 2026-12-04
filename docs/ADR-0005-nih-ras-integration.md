@@ -4,12 +4,15 @@
 
 **Proposed**
 Decision Date: 2026-03-12
+Implementation: realm profiles and identity mapping done; passport/visa processing not
+started (Section 4.2)
 
 ### Review History
 
 | Date       | Status   | Notes         |
 |------------|----------|---------------|
 | 2026-03-12 | Proposed | Initial draft |
+| 2026-12-02 | Proposed | Authorization sources: visas, deployment-held records through ERMrest role queries, or both (Section 3); RAS issues refresh tokens for offline-access requests (Section 4.4); the provider's implemented identity mapping described, visa processing marked not yet built (Sections 4.2, 6) |
 
 ---
 
@@ -32,9 +35,13 @@ The integration has two distinct components:
 1. **OIDC Relying Party configuration**: add NIH-RAS as a named realm in
    `oidc_idp_profiles.json`, allowing users to authenticate via NIH Login.
 
-2. **Session augmentation**: after authentication, extract and validate the
-   GA4GH Passport and Visas issued by RAS, and populate canonical session
-   claims that resource servers can use for access control decisions.
+2. **Session augmentation**: after authentication, populate the session claims
+   that resource servers use for access control decisions. RAS itself supplies
+   authorization data as the GA4GH Passport and its Visas, which this ADR's
+   provider extracts and validates. A deployment can instead, or as well, hold
+   its own authorization records (roles, approved access requests) and look them
+   up at login. Which sources a realm uses is a matter of which augmentation
+   provider its profile configures (Section 3).
 
 ### 2.1 GA4GH Passport and Visa Model
 
@@ -83,7 +90,8 @@ three extension points:
 - `fetch_dependent_tokens(access_token, userinfo, ...)`: obtain additional
   tokens from the IDP (used by the Globus provider for dependent tokens).
 - `process_additional_tokens(tokens, ...)`: post-process token responses.
-- `enrich_userinfo(userinfo, additional_tokens)`: add claims to the session.
+- `enrich_userinfo(userinfo, additional_tokens)`: add claims to the session. (Since ADR-0012 it
+  returns an `EnrichmentResult` naming any source that failed.)
 
 The `GlobusSessionAugmentationProvider` is the reference implementation,
 demonstrating the pattern for IDP-specific augmentation. The RAS provider
@@ -107,6 +115,23 @@ Credenza SHALL integrate NIH-RAS as a supported OIDC realm by:
 
 Visa signature verification SHALL be mandatory. Expired visas SHALL be
 excluded from session claims. Untrusted visa issuers SHALL be rejected.
+
+Visas are one source of authorization data, not the only one. The augmentation
+mechanism lets a realm draw its authorization claims from whichever sources the
+deployment uses, chosen by the provider its profile names:
+
+- **Visas**: `RasSessionAugmentationProvider` (this ADR) turns RAS-issued
+  Passport Visas into `ras_*` claims, for deployments whose access decisions
+  rest on dbGaP and other GA4GH grants.
+- **Deployment-held records**: `DerivaErmrestSessionAugmentationProvider` runs
+  configured ERMrest queries as the user (role assignments, approved access
+  requests) and adds the results as role principals, for deployments that keep
+  their own access records rather than relying on visas.
+- **Both**: providers compose by subclassing. `RasDerivaErmrestSessionAugmentationProvider`
+  combines the RAS provider with the ERMrest role queries, so a realm can carry
+  RAS identity handling, visa-derived claims and deployment roles together.
+
+Resource servers enforce on whichever claims the realm provides (Section 5).
 
 ---
 
@@ -144,16 +169,52 @@ Notes:
 
 ### 4.2 RasSessionAugmentationProvider
 
-A new file `credenza/api/session/augmentation/ras_provider.py`:
+`credenza/api/session/augmentation/ras_provider.py` holds the provider. It has two
+parts: identity mapping, which is implemented, and passport/visa processing, which is
+specified here but not yet built.
 
 ```python
 class RasSessionAugmentationProvider(DefaultSessionAugmentationProvider):
     ...
 ```
 
+#### Identity mapping (implemented)
+
+**`build_identities(userinfo)`** turns the federated identities RAS reports into the
+shared `identities` claim that resource servers consume. RAS reports them under
+`federated_identities_ial2` (IAL2-verified) and `federated_identities`, each block
+keyed by source provider (e.g. `login.gov`) and split into a `sources` part (the
+identity handle, upstream subject and IAL) and an `identities` part (mail, user id,
+names). The provider pairs the two by source and returns a map keyed by the identity
+handle (`sources[src].identity_username`, e.g. `<userid>@login.gov`):
+
+```json
+{
+  "<userid>@login.gov": {
+    "iss": "login.gov", "provider": "login.gov",
+    "sub": "<upstream subject>", "ial": 2,
+    "email": "...", "userid": "...", "name": "First Last",
+    "authenticated": true
+  }
+}
+```
+
+- The identity used to authenticate this login (the block's `authenticated_identity`)
+  is marked `"authenticated": true`. The others are linked accounts, bound to the user
+  by an earlier linking step and carrying their own, possibly lower, `ial`;
+  authorization decisions need to tell the two apart.
+- An identity seen under `federated_identities_ial2` is not overwritten by the same
+  identity under `federated_identities`.
+- Identity handles are trimmed of surrounding whitespace, which RAS has been observed
+  to emit; an entry without a handle is skipped.
+- `default_identity` is not surfaced. RAS documents it in two incompatible shapes, and
+  `authenticated` plus the per-entry `ial` already express what it would.
+
+#### Passport and visa processing (not yet implemented)
+
 **`enrich_userinfo(userinfo, additional_tokens)`**:
 
-This is the primary extension point. Called after OIDC login with the
+This is the extension point for visas. Called after OIDC login with the
 initial userinfo dict (which includes `ga4gh_passport_v1` from RAS).
 
 Logic:
@@ -244,11 +305,15 @@ which may be shorter or longer than the Credenza session TTL. Three cases:
 2. **Session expires before all visas**: normal case; the session lifecycle
    governs access.
 
-3. **Passport refresh**: RAS does NOT issue refresh tokens; sessions
-   established via NIH-RAS are fixed-lifetime with no upstream token
-   refresh. The device flow's background refresh mechanism does not apply
-   to RAS sessions. When a RAS session expires, the user must re-authenticate
-   to obtain a fresh passport.
+3. **Upstream refresh**: RAS issues a refresh token when the authorization
+   request asks for offline access with the `access_type=offline` parameter
+   (it does not honor the `offline_access` scope, so RAS profiles set
+   `request_offline_access_scope_in_device_flow: false`). Credenza's device
+   flow sends that parameter, so a RAS device session gets a refresh token,
+   and the background refresh worker keeps its access token current and
+   re-runs augmentation after each refresh. Browser logins do not request
+   offline access; they are fixed-lifetime, bounded by the realm's
+   `session_max_lifetime`, and the user re-authenticates when one ends.
 
 The `ras_passport_earliest_exp` claim stores the minimum visa expiry
 across all processed visas. This can be used to bound the session TTL:
@@ -382,6 +447,11 @@ This logic belongs in the resource server, not in Credenza. Credenza
 surfaces the claims; enforcement is the resource server's responsibility
 (consistent with ADR-0001 section 3.6).
 
+A realm whose authorization comes from deployment-held records instead
+(Section 3) carries it as role principals in the session's attributes, and
+resource servers enforce on those through their ordinary ACLs, with no visa
+handling at all.
+
 ---
 
 ## 6. Acceptance Criteria
@@ -404,6 +474,12 @@ surfaces the claims; enforcement is the resource server's responsibility
     mixed valid/expired visas, untrusted issuer visa skipped, bad signature
     skipped, JWKS fetch failure (visa skipped), `ControlledAccessGrants`
     and `AffiliationAndRole` claim mapping.
+13. `build_identities()` maps `federated_identities_ial2` and
+    `federated_identities` into the `identities` claim, keyed by identity
+    handle, with the authenticated identity marked and IAL2 entries taking
+    precedence (met: `test/api/session/test_ras_provider.py`).
+14. Identity handles with surrounding whitespace still match
+    `authenticated_identity`, and an entry without a handle is skipped (met).
 
 ---
 
@@ -426,9 +502,9 @@ surfaces the claims; enforcement is the resource server's responsibility
 - Visa expiry independent of session expiry creates a dual-TTL model that
   resource servers must understand. The `expires` field in grant claims
   makes this explicit but requires resource server awareness.
-- RAS does not issue refresh tokens; sessions are fixed-lifetime. Users must
-  re-authenticate when sessions expire, unlike Globus/device flow sessions
-  that can auto-refresh.
+- Only device sessions, which request offline access, get a RAS refresh token
+  and refresh in the background. Browser sessions are fixed-lifetime, and
+  users re-authenticate when one ends.
 - NIH-RAS staging and production are separate environments requiring separate
   client registrations and credentials.
 - The GA4GH Passport spec is evolving (currently v1.2); the provider may need

@@ -84,14 +84,18 @@ token lifecycle across the deployment.
 * #### [Configuration Reference](docs/configuration.md) — `credenza.env`, `oidc_idp_profiles.json`, and `client_registry.json`
 * #### [OAuth & OIDC Profile](docs/credenza-oauth-profile.md) — supported RFCs, grant types, and token characteristics
 * #### [Security Model](docs/security_model.md) — threat model, trust boundaries, and operational assumptions
-* #### [ADR-0001: Narrow OAuth AS Profile](docs/ADR-0001-narrow-oauth-profile.md) — architecture decision record for AS functionality
-* #### [ADR-0002: Delegation Consent](docs/ADR-0002-delegation-consent.md) — optional consent UI and delegation transparency
-* #### [ADR-0003: mTLS Client Authentication](docs/ADR-0003-mtls-client-auth.md) — RFC 8705 mutual TLS adapter
-* #### [ADR-0004: private_key_jwt Client Authentication](docs/ADR-0004-private-key-jwt-client-auth.md) — RFC 7523 asymmetric JWT adapter (blue-sky)
-* #### [ADR-0005: NIH-RAS Integration](docs/ADR-0005-nih-ras-integration.md) — NIH RAS IDP support and GA4GH Passport/Visa session augmentation for controlled-access biomedical data
-* #### [ADR-0006: Dependent Token Vending](docs/ADR-0006-dependent-token-vending.md) — secure client retrieval of upstream auxiliary tokens (e.g., Globus dependent tokens) via token exchange
-* #### [ADR-0007: Refreshable Derived Sessions](docs/ADR-0007-refreshable-derived-sessions.md) — opt-in refresh tokens for derived sessions with three-tier wall-clock cap; enables long-running API workloads against IDPs without offline_access (e.g., NIH RAS)
-* #### [ADR-0008: Cross-Credenza Federation](docs/ADR-0008-cross-credenza-token-exchange.md) — peer introspection fallback for split deployments where tokens issued by one Credenza instance must be validated by another
+* #### [ADR-0001: Narrow OAuth AS Profile](docs/ADR-0001-narrow-oauth-profile.md) — **Accepted, implemented.** Architecture decision record for AS functionality
+* #### [ADR-0002: Delegation Consent](docs/ADR-0002-delegation-consent.md) — **Accepted, implemented.** Optional consent UI and delegation transparency
+* #### [ADR-0003: mTLS Client Authentication](docs/ADR-0003-mtls-client-auth.md) — **Proposed.** RFC 8705 mutual TLS adapter
+* #### [ADR-0004: private_key_jwt Client Authentication](docs/ADR-0004-private-key-jwt-client-auth.md) — **Proposed (blue-sky).** RFC 7523 asymmetric JWT adapter
+* #### [ADR-0005: NIH-RAS Integration](docs/ADR-0005-nih-ras-integration.md) — **In progress:** RAS login realms and federated identity mapping are implemented; GA4GH Passport/Visa verification is not started. NIH RAS IDP support and GA4GH Passport/Visa session augmentation for controlled-access biomedical data
+* #### [ADR-0006: Dependent Token Vending](docs/ADR-0006-dependent-token-vending.md) — **Proposed.** Secure client retrieval of upstream auxiliary tokens (e.g., Globus dependent tokens) via token exchange
+* #### [ADR-0007: Refreshable Derived Sessions](docs/ADR-0007-refreshable-derived-sessions.md) — **Proposed.** Opt-in refresh tokens for derived sessions with three-tier wall-clock cap; enables long-running API workloads at delegated intermediaries (e.g., MCP servers acting on behalf of authenticated users)
+* #### [ADR-0008: Cross-Credenza Federation](docs/ADR-0008-cross-credenza-token-exchange.md) — **Proposed.** Peer introspection fallback for split deployments where tokens issued by one Credenza instance must be validated by another
+* #### [ADR-0009: DERIVA Session Modernization](docs/ADR-0009-deriva-session-modernization.md) — **Tabled.** Retiring `ENABLE_LEGACY_API` axis by axis, migrating DERIVA consumers off the webauthn2-compatible session contract without a coordinated flag day
+* #### [ADR-0010: M2M Client Credential Provisioning CLI](docs/ADR-0010-credenza-manage-cli.md) — **Accepted, implemented.** `credenza-manage` CLI that manages client registry entries (secret hashing included), mints `client_credentials` tokens into deriva-py credential files for standalone and CI test workflows, sets up robot daemons that renew their own tokens, and lists and ends live sessions (a client's, a person's, or named ones) from the server host
+* #### [ADR-0011: Step-Up Role Assumption](docs/ADR-0011-step-up-role-assumption.md) — **Proposed.** Time-boxed assumption of privileged catalog roles after a fresh IdP re-authentication, instead of standing grants
+* #### [ADR-0012: Configurable Session Attributes in the Audit Log](docs/ADR-0012-configurable-audit-attributes.md) — **Accepted, implemented.** Per-realm selectors that write a session's role and permission principals to the audit log
 
 ### Project Status
 

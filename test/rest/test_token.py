@@ -11,6 +11,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+import dataclasses
+import logging
 import time
 import pytest
 from flask import request
@@ -27,7 +29,10 @@ from credenza.api.auth.client.adapters.adapter import (
 from credenza.api.auth.client.client_registry import ClientRegistry, ClientRecord, AdapterConfig
 from credenza.api.common.errors import OAuthError
 from credenza.api.common.rate_limit import FixedWindowJitterLimiter
-from credenza.api.session.storage.session_store import SessionType
+from credenza.api.session.storage.session_store import SessionType, ISSUED_TO_CLIENT
+
+
+_UNSET = object()  # distinguishes "not passed" from an explicit None override
 
 
 class DummyAdapter(AdapterInterface):
@@ -87,7 +92,8 @@ def make_client_record(client_id: str, *,
                        allowed_claims=None,
                        allowed_auth_methods=None,
                        allowed_redirect_uris=None,
-                       allowed_token_exchange_targets=None):
+                       allowed_token_exchange_targets=None,
+                       absolute_session_lifetime_seconds=_UNSET):
     """Construct a ClientRecord suitable for tests (mirrors registry-loaded shape)."""
 
     # Default to allowing client_credentials unless test overrides it.
@@ -120,7 +126,11 @@ def make_client_record(client_id: str, *,
         allowed_redirect_uris=list(allowed_redirect_uris or []),
         allowed_token_exchange_targets=list(allowed_token_exchange_targets or []),
         max_session_ttl_seconds=token_mod.DEFAULT_CLIENT_AUTH_MAX_SESSION_TTL,
-        absolute_session_lifetime_seconds=token_mod.DEFAULT_CLIENT_AUTH_MAX_SESSION_TTL,
+        absolute_session_lifetime_seconds=(
+            token_mod.DEFAULT_CLIENT_AUTH_MAX_SESSION_TTL
+            if absolute_session_lifetime_seconds is _UNSET
+            else absolute_session_lifetime_seconds
+        ),
         default_resources=list(default_resources),
         default_scopes=list(default_scopes),
         additional_claims=additional_claims,
@@ -412,6 +422,220 @@ def test_client_credentials_happy_path_end_to_end(app):
 
         assert body["token_type"] == "bearer"
         assert isinstance(body["expires_in"], int)
+
+
+def test_client_credentials_absolute_lifetime_clamped_to_ceiling(app):
+    """
+    A client configuring an absolute_session_lifetime_seconds larger than the
+    server-wide MAX_ABSOLUTE_SESSION_LIFETIME_SECONDS ceiling gets clamped down to
+    the ceiling, not the larger client-configured value.
+    """
+    subj = Subject(provider="client_secret", subject_id="svc-ceiling")
+    ar = AdapterResult(subject=subj, additional_claims={}, auth_context={})
+    adapter = StubAdapter(result=ar, raise_exc=None)
+
+    client = make_client_record(
+        "svc-ceiling-client",
+        allowed_resources=["urn:svc:r1"],
+        default_resources=["urn:svc:r1"],
+        adapter_instance=adapter,
+        absolute_session_lifetime_seconds=31536000,  # 1 year, exceeds the default ceiling
+    )
+    registry = ClientRegistry(version="1", clients={"svc-ceiling-client": client})
+
+    app.config["CLIENT_REGISTRY"] = registry
+    app.config["IDP_CLAIM_MAPS"] = {}
+    # exercise the default ceiling explicitly rather than relying on app.py's env default
+    app.config["MAX_ABSOLUTE_SESSION_LIFETIME_SECONDS"] = token_mod.MAX_ABSOLUTE_SESSION_LIFETIME_SECONDS
+
+    before = int(time.time())
+    with app.test_client() as c:
+        resp = c.post(
+            "/token",
+            data={
+                "client_id": "svc-ceiling-client",
+                "grant_type": token_mod.GrantType.CLIENT_CREDENTIALS.value,
+            },
+        )
+        assert resp.status_code == 200
+
+        # SessionStore()'s default backend arg is shared across tests (a mutable
+        # default argument), so filter by sub rather than assuming index 0.
+        store = app.config["SESSION_STORE"]
+        session = next(
+            s for sid in store.list_session_ids()
+            if (s := store.get_session_data(sid)) and s.userinfo.get("sub") == subj.to_sub()
+        )
+        # absolute_expires_at must reflect the ceiling (86400s), not the client's
+        # requested 31536000s.
+        assert session.absolute_expires_at <= before + token_mod.MAX_ABSOLUTE_SESSION_LIFETIME_SECONDS + 5
+        assert session.absolute_expires_at < before + 31536000
+
+
+def test_client_credentials_absolute_lifetime_unset_uses_ceiling_default(app):
+    """
+    A client with no absolute_session_lifetime_seconds configured (None, as happens
+    when the field is omitted from client_registry.json) falls back to the ceiling
+    itself, preserving today's default behavior.
+    """
+    subj = Subject(provider="client_secret", subject_id="svc-unset")
+    ar = AdapterResult(subject=subj, additional_claims={}, auth_context={})
+    adapter = StubAdapter(result=ar, raise_exc=None)
+
+    client = make_client_record(
+        "svc-unset-client",
+        allowed_resources=["urn:svc:r1"],
+        default_resources=["urn:svc:r1"],
+        adapter_instance=adapter,
+        absolute_session_lifetime_seconds=None,
+    )
+    registry = ClientRegistry(version="1", clients={"svc-unset-client": client})
+
+    app.config["CLIENT_REGISTRY"] = registry
+    app.config["IDP_CLAIM_MAPS"] = {}
+    app.config["MAX_ABSOLUTE_SESSION_LIFETIME_SECONDS"] = token_mod.MAX_ABSOLUTE_SESSION_LIFETIME_SECONDS
+
+    before = int(time.time())
+    with app.test_client() as c:
+        resp = c.post(
+            "/token",
+            data={
+                "client_id": "svc-unset-client",
+                "grant_type": token_mod.GrantType.CLIENT_CREDENTIALS.value,
+            },
+        )
+        assert resp.status_code == 200
+
+        store = app.config["SESSION_STORE"]
+        session = next(
+            s for sid in store.list_session_ids()
+            if (s := store.get_session_data(sid)) and s.userinfo.get("sub") == subj.to_sub()
+        )
+        assert before + token_mod.MAX_ABSOLUTE_SESSION_LIFETIME_SECONDS <= session.absolute_expires_at <= \
+               before + token_mod.MAX_ABSOLUTE_SESSION_LIFETIME_SECONDS + 5
+
+
+def test_client_credentials_long_absolute_lifetime_triggers_audit_event(caplog, app):
+    """
+    A client whose (post-ceiling-clamp) absolute lifetime exceeds
+    LONG_ABSOLUTE_LIFETIME_AUDIT_THRESHOLD_SECONDS gets a non-blocking
+    token_issued_long_absolute_lifetime audit event -- issuance still succeeds.
+    """
+    subj = Subject(provider="client_secret", subject_id="svc-long-lived")
+    ar = AdapterResult(subject=subj, additional_claims={}, auth_context={})
+    adapter = StubAdapter(result=ar, raise_exc=None)
+
+    client = make_client_record(
+        "svc-long-lived-client",
+        allowed_resources=["urn:svc:r1"],
+        default_resources=["urn:svc:r1"],
+        adapter_instance=adapter,
+        absolute_session_lifetime_seconds=31536000,  # 1 year, well past the 14-day threshold
+    )
+    registry = ClientRegistry(version="1", clients={"svc-long-lived-client": client})
+
+    app.config["CLIENT_REGISTRY"] = registry
+    app.config["IDP_CLAIM_MAPS"] = {}
+    # raise the ceiling too, so the configured value isn't clamped below the threshold
+    app.config["MAX_ABSOLUTE_SESSION_LIFETIME_SECONDS"] = 31536000
+
+    with caplog.at_level(logging.INFO):
+        with app.test_client() as c:
+            resp = c.post(
+                "/token",
+                data={
+                    "client_id": "svc-long-lived-client",
+                    "grant_type": token_mod.GrantType.CLIENT_CREDENTIALS.value,
+                },
+            )
+            assert resp.status_code == 200
+
+    events = [r.msg["event"] for r in caplog.records if isinstance(r.msg, dict) and "event" in r.msg]
+    assert "token_issued_long_absolute_lifetime" in events
+    assert "token_issued" in events  # issuance itself is unaffected
+    [issued] = _audit_records(caplog, "token_issued")
+    assert issued["session_id"] in app.config["SESSION_STORE"].list_session_ids()
+    assert "session" not in issued
+
+
+def test_client_credentials_normal_lifetime_no_long_lifetime_audit_event(caplog, app):
+    """A client with a normal (default, ~30-minute) absolute lifetime does not
+    trigger the long-lifetime audit event."""
+    subj = Subject(provider="client_secret", subject_id="svc-normal")
+    ar = AdapterResult(subject=subj, additional_claims={}, auth_context={})
+    adapter = StubAdapter(result=ar, raise_exc=None)
+
+    client = make_client_record(
+        "svc-normal-client",
+        allowed_resources=["urn:svc:r1"],
+        default_resources=["urn:svc:r1"],
+        adapter_instance=adapter,
+    )
+    registry = ClientRegistry(version="1", clients={"svc-normal-client": client})
+
+    app.config["CLIENT_REGISTRY"] = registry
+    app.config["IDP_CLAIM_MAPS"] = {}
+
+    with caplog.at_level(logging.INFO):
+        with app.test_client() as c:
+            resp = c.post(
+                "/token",
+                data={
+                    "client_id": "svc-normal-client",
+                    "grant_type": token_mod.GrantType.CLIENT_CREDENTIALS.value,
+                },
+            )
+            assert resp.status_code == 200
+
+    events = [r.msg["event"] for r in caplog.records if isinstance(r.msg, dict) and "event" in r.msg]
+    assert "token_issued_long_absolute_lifetime" not in events
+    assert "token_issued" in events
+
+
+def _issue_with_lifetimes(app, caplog, client_id, *, idle, absolute, ceiling=None):
+    """Issue a client_credentials token for a client with the given lifetimes; return
+    (response JSON, session, token_issued audit record)."""
+    subj = Subject(provider="client_secret", subject_id=client_id)
+    adapter = StubAdapter(result=AdapterResult(subject=subj, additional_claims={}, auth_context={}))
+    client = make_client_record(client_id, allowed_resources=["urn:svc:r1"], default_resources=["urn:svc:r1"],
+                                adapter_instance=adapter, absolute_session_lifetime_seconds=absolute)
+    client = dataclasses.replace(client, max_session_ttl_seconds=idle)
+    app.config["CLIENT_REGISTRY"] = ClientRegistry(version="1", clients={client_id: client})
+    app.config["IDP_CLAIM_MAPS"] = {}
+    if ceiling is not None:
+        app.config["MAX_ABSOLUTE_SESSION_LIFETIME_SECONDS"] = ceiling
+    with caplog.at_level(logging.INFO):
+        with app.test_client() as c:
+            resp = c.post("/token", data={"client_id": client_id,
+                                          "grant_type": token_mod.GrantType.CLIENT_CREDENTIALS.value})
+    assert resp.status_code == 200
+    body = resp.get_json()
+    _, session = app.config["SESSION_STORE"].get_active_session_by_session_key(body["access_token"])
+    [issued] = _audit_records(caplog, "token_issued")
+    return body, session, issued
+
+
+@pytest.mark.parametrize("idle, absolute, ceiling, expected", [
+    (88200, 88200, 86400, 86400),   # idle TTL above the server ceiling
+    (1800, 600, None, 600),         # registry entry with absolute lifetime below the idle TTL
+])
+def test_client_credentials_idle_ttl_clamped_to_absolute_lifetime(caplog, app, idle, absolute, ceiling, expected):
+    """expires_in never overstates a token's life: the idle TTL is clamped to the
+    (ceiling-clamped) absolute lifetime, and the clamp is recorded in token_issued."""
+    before = int(time.time())
+    body, session, issued = _issue_with_lifetimes(app, caplog, "svc-clamp", idle=idle, absolute=absolute,
+                                                  ceiling=ceiling)
+    assert body["expires_in"] == expected
+    assert session is not None and session.expires_at <= int(time.time()) + expected
+    assert session.expires_at >= before + expected
+    assert issued["ttl"] == expected and issued["absolute_ttl"] == expected
+    assert issued["ttl_clamped_to_absolute"] is True
+
+
+def test_client_credentials_idle_ttl_within_absolute_not_flagged(caplog, app):
+    body, _, issued = _issue_with_lifetimes(app, caplog, "svc-noclamp", idle=1800, absolute=86400)
+    assert body["expires_in"] == 1800
+    assert "ttl_clamped_to_absolute" not in issued
 
 
 def test_adapter_autherror_propagates(monkeypatch, app):
@@ -786,6 +1010,11 @@ _RESOURCE_TC = "https://api.example/"
 _VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"  # 43-char RFC 7636 example
 
 
+def _audit_records(caplog, event):
+    """Audit records of the given event type captured by caplog."""
+    return [r.msg for r in caplog.records if isinstance(r.msg, dict) and r.msg.get("event") == event]
+
+
 def _s256(verifier: str) -> str:
     digest = hashlib.sha256(verifier.encode("ascii")).digest()
     return base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
@@ -941,19 +1170,22 @@ def test_authz_code_single_use(app, store):
     assert r2.status_code == 400
 
 
-def test_authz_code_client_mismatch(app, store):
-    """Code issued to different client -- 400."""
+def test_authz_code_client_mismatch(caplog, app, store):
+    """Code issued to different client -- 400, audited against the code's session."""
     _make_authz_client(app)
     sid, _ = _create_user_session(store)
     code, _ = _store_code(store, session_id=sid, client_id="other-client")
-    with app.test_client() as c:
-        resp = c.post("/token", data={
-            "client_id":    "authz-client",
-            "grant_type":   "authorization_code",
-            "code":         code,
-            "redirect_uri": _REDIRECT_URI_TC,
-        })
+    with caplog.at_level(logging.INFO):
+        with app.test_client() as c:
+            resp = c.post("/token", data={
+                "client_id":    "authz-client",
+                "grant_type":   "authorization_code",
+                "code":         code,
+                "redirect_uri": _REDIRECT_URI_TC,
+            })
     assert resp.status_code == 400
+    [record] = _audit_records(caplog, "token_authz_code_client_mismatch")
+    assert record["session_id"] == sid
 
 
 def test_authz_code_redirect_uri_mismatch(app, store):
@@ -971,22 +1203,25 @@ def test_authz_code_redirect_uri_mismatch(app, store):
     assert resp.status_code == 400
 
 
-def test_authz_code_pkce_wrong_verifier(app, store):
-    """Wrong code_verifier -- 400 INVALID_GRANT."""
+def test_authz_code_pkce_wrong_verifier(caplog, app, store):
+    """Wrong code_verifier -- 400 INVALID_GRANT, audited against the code's session."""
     _make_authz_client(app)
     sid, _ = _create_user_session(store)
     challenge = _s256(_VERIFIER)
     code, _ = _store_code(store, session_id=sid,
                           code_challenge=challenge, code_challenge_method="S256")
-    with app.test_client() as c:
-        resp = c.post("/token", data={
-            "client_id":     "authz-client",
-            "grant_type":    "authorization_code",
-            "code":          code,
-            "redirect_uri":  _REDIRECT_URI_TC,
-            "code_verifier": "wrong-verifier-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
-        })
+    with caplog.at_level(logging.INFO):
+        with app.test_client() as c:
+            resp = c.post("/token", data={
+                "client_id":     "authz-client",
+                "grant_type":    "authorization_code",
+                "code":          code,
+                "redirect_uri":  _REDIRECT_URI_TC,
+                "code_verifier": "wrong-verifier-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            })
     assert resp.status_code == 400
+    [record] = _audit_records(caplog, "token_authz_code_pkce_failed")
+    assert record["session_id"] == sid
 
 
 def test_authz_code_pkce_missing_verifier(app, store):
@@ -1158,8 +1393,8 @@ def test_token_exchange_invalid_subject_token(app, store):
     assert resp.status_code == 400
 
 
-def test_token_exchange_transitive_denied(app, store):
-    """DERIVED sessions cannot be used as subject tokens."""
+def test_token_exchange_transitive_denied(caplog, app, store):
+    """DERIVED sessions cannot be used as subject tokens; the denial names the presented session."""
     _make_exchange_client(app)
     sid = store.generate_session_id()
     skey, _ = store.create_session(
@@ -1171,14 +1406,18 @@ def test_token_exchange_transitive_denied(app, store):
         scopes="openid",
         allowed_resources=[_RESOURCE_TC],
     )
-    with app.test_client() as c:
-        resp = c.post("/token", data={
-            "client_id":          "exchange-client",
-            "grant_type":         _TOKEN_EXCHANGE_GRANT,
-            "subject_token":      skey,
-            "subject_token_type": _TOKEN_TYPE_ACCESS,
-        })
+    with caplog.at_level(logging.INFO):
+        with app.test_client() as c:
+            resp = c.post("/token", data={
+                "client_id":          "exchange-client",
+                "grant_type":         _TOKEN_EXCHANGE_GRANT,
+                "subject_token":      skey,
+                "subject_token_type": _TOKEN_TYPE_ACCESS,
+            })
     assert resp.status_code == 403
+    [record] = _audit_records(caplog, "token_exchange_transitive_denied")
+    assert record["session_id"] == sid
+    assert "sid" not in record
 
 
 def test_token_exchange_default_deny_no_targets(app, store):
@@ -1269,19 +1508,22 @@ def test_token_exchange_cross_resource_delegation_denied_without_target(app, sto
     assert resp.status_code == 403
 
 
-def test_token_exchange_scope_escalation_beyond_subject(app, store):
-    """Requesting a scope not held by the subject -- 403."""
+def test_token_exchange_scope_escalation_beyond_subject(caplog, app, store):
+    """Requesting a scope not held by the subject -- 403; the denial names the presented session."""
     _make_exchange_client(app, allowed_scopes=["openid", "email", "admin"])
-    _, skey = _create_subject_session(store, scopes="openid email")
-    with app.test_client() as c:
-        resp = c.post("/token", data={
-            "client_id":          "exchange-client",
-            "grant_type":         _TOKEN_EXCHANGE_GRANT,
-            "subject_token":      skey,
-            "subject_token_type": _TOKEN_TYPE_ACCESS,
-            "scope":              "openid email admin",
-        })
+    sid, skey = _create_subject_session(store, scopes="openid email")
+    with caplog.at_level(logging.INFO):
+        with app.test_client() as c:
+            resp = c.post("/token", data={
+                "client_id":          "exchange-client",
+                "grant_type":         _TOKEN_EXCHANGE_GRANT,
+                "subject_token":      skey,
+                "subject_token_type": _TOKEN_TYPE_ACCESS,
+                "scope":              "openid email admin",
+            })
     assert resp.status_code == 403
+    [record] = _audit_records(caplog, "token_exchange_scope_escalation")
+    assert record["session_id"] == sid
 
 
 def test_token_exchange_scope_beyond_client_allowed(app, store):
@@ -1375,6 +1617,111 @@ def test_revoke_happy_path_user_session(app, store):
     assert resp.status_code == 200
     # Session should be gone
     assert store.get_session_by_session_key(skey) == (None, None)
+
+
+def _register(app, *records):
+    app.config["CLIENT_REGISTRY"] = ClientRegistry(version="1", clients={r.client_id: r for r in records})
+
+
+def _revoker(client_id):
+    """A public client that may call /revoke (public clients revoke with client_id alone)."""
+    return make_client_record(client_id=client_id, public=True, allowed_grant_types=["authorization_code"],
+                              allowed_resources=[_RESOURCE_TC])
+
+
+def _service_session_issued_to(store, client_id):
+    sid = store.generate_session_id()
+    skey, _ = store.create_session(
+        session_id=sid, session_type=SessionType.SERVICE, access_token=store.generate_session_key(),
+        userinfo={"sub": "svc1"}, realm="test", metadata={ISSUED_TO_CLIENT: client_id},
+    )
+    return sid, skey
+
+
+def test_revoke_by_issuing_client(app, store):
+    _register(app, _revoker("owner"))
+    _, skey = _service_session_issued_to(store, "owner")
+    with app.test_client() as c:
+        resp = c.post("/revoke", data={"client_id": "owner", "token": skey})
+    assert resp.status_code == 200
+    assert store.get_session_by_session_key(skey) == (None, None)
+
+
+def test_revoke_by_another_client_refused(app, store, caplog):
+    """RFC 7009 sec. 2.1: a token issued to one client cannot be revoked by another."""
+    _register(app, _revoker("owner"), _revoker("other"))
+    sid, skey = _service_session_issued_to(store, "owner")
+    with caplog.at_level(logging.INFO):
+        with app.test_client() as c:
+            resp = c.post("/revoke", data={"client_id": "other", "token": skey})
+    assert resp.status_code == 401
+    assert store.get_session_by_session_key(skey)[0] == sid  # still live
+    [mismatch] = _audit_records(caplog, "revoke_token_client_mismatch")
+    assert mismatch["client_id"] == "other" and mismatch["issued_to_client_id"] == "owner"
+    assert not _audit_records(caplog, "token_revoked")
+
+
+def test_revoke_older_service_session_checked_through_auth_context(app, store):
+    """A client_credentials session from before ISSUED_TO_CLIENT was recorded still names
+    its client in auth_context, so it gets the ownership check too."""
+    _register(app, _revoker("owner"), _revoker("other"))
+    sid = store.generate_session_id()
+    skey, _ = store.create_session(
+        session_id=sid, session_type=SessionType.SERVICE, access_token=store.generate_session_key(),
+        userinfo={"sub": "svc1"}, realm="test",
+        metadata={"auth_context": {"name": "client_secret", "client_id": "owner"}},
+    )
+    with app.test_client() as c:
+        assert c.post("/revoke", data={"client_id": "other", "token": skey}).status_code == 401
+        assert c.post("/revoke", data={"client_id": "owner", "token": skey}).status_code == 200
+
+
+def test_revoke_session_without_recorded_client_by_any_client(app, store):
+    """Browser logins, and sessions created before the issuing client was recorded,
+    stay revocable by any registered client presenting them."""
+    _register(app, _revoker("anyone"))
+    _, skey = _create_user_session(store)
+    with app.test_client() as c:
+        resp = c.post("/revoke", data={"client_id": "anyone", "token": skey})
+    assert resp.status_code == 200
+    assert store.get_session_by_session_key(skey) == (None, None)
+
+
+def test_revoke_unregistered_client_refused(app, store):
+    app.config["ALLOW_UNREGISTERED_CLIENTS"] = True
+    _register(app)
+    _, skey = _service_session_issued_to(store, "owner")
+    with app.test_client() as c:
+        resp = c.post("/revoke", data={"client_id": "nobody", "token": skey})
+    assert resp.status_code == 401
+
+
+def test_client_credentials_session_records_issuing_client(app):
+    subj = Subject(provider="client_secret", subject_id="svc-rec")
+    adapter = StubAdapter(result=AdapterResult(subject=subj, additional_claims={}, auth_context={}))
+    _register(app, make_client_record("svc-rec", allowed_resources=["urn:svc:r1"],
+                                      default_resources=["urn:svc:r1"], adapter_instance=adapter))
+    app.config["IDP_CLAIM_MAPS"] = {}
+    with app.test_client() as c:
+        resp = c.post("/token", data={"client_id": "svc-rec",
+                                      "grant_type": token_mod.GrantType.CLIENT_CREDENTIALS.value})
+    _, session = app.config["SESSION_STORE"].get_active_session_by_session_key(resp.get_json()["access_token"])
+    assert session.session_metadata.system[ISSUED_TO_CLIENT] == "svc-rec"
+
+
+def test_token_exchange_session_records_issuing_client(app, store):
+    _make_exchange_client(app)
+    _, skey = _create_subject_session(store)
+    with app.test_client() as c:
+        resp = c.post("/token", data={
+            "client_id":          "exchange-client",
+            "grant_type":         _TOKEN_EXCHANGE_GRANT,
+            "subject_token":      skey,
+            "subject_token_type": _TOKEN_TYPE_ACCESS,
+        })
+    assert resp.status_code == 200
+    _, derived = store.get_active_session_by_session_key(resp.get_json()["access_token"])
+    assert derived.session_metadata.system[ISSUED_TO_CLIENT] == "exchange-client"
 
 
 def test_revoke_happy_path_service_session(app, store):
@@ -1607,6 +1954,58 @@ def test_device_token_success(app, store):
     assert "expires_in" in data
     # Device flow must be cleaned up
     assert store.get_device_flow("success-code") is None
+
+
+def test_device_token_issued_audit_names_session(caplog, app, store):
+    """device_token_issued carries the session id, joining the polling client's IP and user agent
+    to the device_login event, which records the approving browser's."""
+    _make_device_poll_client(app)
+    sid, skey, session = _make_device_session(store)
+    store.set_device_flow("audit-code", {
+        "client_id":   DEVICE_CLIENT_ID,
+        "verified":    True,
+        "session_key": skey,
+        "interval":    0,
+        "last_poll_at": 0,
+    }, ttl=60)
+    with caplog.at_level(logging.INFO):
+        with app.test_client() as c:
+            resp = c.post("/token", data={
+                "client_id":   DEVICE_CLIENT_ID,
+                "grant_type":  DEVICE_GRANT,
+                "device_code": "audit-code",
+            })
+    assert resp.status_code == 200
+    issued = [r.msg for r in caplog.records
+              if isinstance(r.msg, dict) and r.msg.get("event") == "device_token_issued"]
+    assert len(issued) == 1
+    assert issued[0]["session_id"] == sid
+    assert issued[0]["client_id"] == DEVICE_CLIENT_ID
+
+
+def test_device_token_session_gone_returns_expired_token(caplog, app, store):
+    """A verified flow whose session has ended returns expired_token, not a server error."""
+    _make_device_poll_client(app)
+    sid, skey, session = _make_device_session(store)
+    store.delete_session(sid)
+    store.set_device_flow("lost-code", {
+        "client_id":   DEVICE_CLIENT_ID,
+        "verified":    True,
+        "session_key": skey,
+        "interval":    0,
+        "last_poll_at": 0,
+    }, ttl=60)
+    with caplog.at_level(logging.INFO):
+        with app.test_client() as c:
+            resp = c.post("/token", data={
+                "client_id":   DEVICE_CLIENT_ID,
+                "grant_type":  DEVICE_GRANT,
+                "device_code": "lost-code",
+            })
+    assert resp.status_code == 400
+    assert resp.get_json()["error"] == "expired_token"
+    events = [r.msg["event"] for r in caplog.records if isinstance(r.msg, dict) and "event" in r.msg]
+    assert "device_token_session_lost" in events
 
 
 def test_device_token_flow_deleted_on_success(app, store):

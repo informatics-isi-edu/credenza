@@ -16,9 +16,7 @@
 import os
 import json
 import logging
-from pathlib import Path
 from threading import Thread
-from dotenv import dotenv_values
 from flask import Flask, jsonify, request, g
 from requests import RequestException, ConnectionError, Timeout
 from werkzeug.utils import import_string
@@ -27,14 +25,13 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from .api.auth.client.adapters.adapter import list_adapters
 from .api.auth.client.client_registry import load_client_registry
 from .api.auth.oidc_client import OIDCClientFactory
-from .api.session.storage.session_store import SessionStore
-from .api.session.storage.backends.base import create_storage_backend
+from .api.session.storage.factory import create_session_store, resolve_encryption_key
 from .api.common.claim_mapper import build_realm_claim_maps
-from .api.common.util import check_client_scope_coverage
+from .api.common.util import check_client_scope_coverage, parse_session_max_lifetime
 from .api.common.rate_limit import FixedWindowJitterLimiter
-from .api.common.crypto import AESGCMCodec
 from .api.common.crypto import register_default_hashers
-from .rest.helpers import is_browser_client, get_request_id
+from .rest.helpers import (is_browser_client, get_request_id, set_auth_cache_headers, client_registry_stamp,
+                           parse_reload_interval)
 from .rest.session import session_blueprint
 from .rest.login import login_blueprint
 from .rest.device import device_blueprint
@@ -45,8 +42,10 @@ from .rest.metadata import metadata_blueprint
 from .rest.authorize import authorize_blueprint
 from .rest.consent import consent_blueprint
 from .telemetry.audit.logger import init_audit_logger
+from .telemetry.audit.attributes import build_realm_attribute_selectors
 from .telemetry.metrics.prometheus import metrics_blueprint
 from .refresh.refresh_worker import run_refresh_worker
+from .env_config import read_env_config, cookie_name
 
 logger = logging.getLogger("credenza")
 
@@ -57,62 +56,10 @@ def load_config(app):
     fall back to sane defaults for any keys still unset.
     Hostname for URLs is taken from CONTAINER_HOSTNAME or system hostname.
     """
-    # defaults for unconfigured variables
-    env_config = {
-        "CREDENZA_DEFAULT_REALM": "default",
-        "CREDENZA_ENABLE_PKCE": "true",
-        "CREDENZA_ENABLE_LEGACY_API": "false",
-        "CREDENZA_ENABLE_REFRESH_WORKER": "true",
-        "CREDENZA_ENCRYPT_SESSION_DATA": "false",
-        "CREDENZA_STORAGE_BACKEND": "memory",
-        "CREDENZA_AUDIT_USE_SYSLOG": "true",
-        "CREDENZA_APP_USE_SYSLOG": "true",
-        "CREDENZA_LEGACY_DEFAULT_RESOURCE": "urn:deriva:rest:service:all",
-        "CREDENZA_DERIVED_SESSION_MAX_TTL": "1800",
-    }
-
-    # Load .env from one of these locations, if it exists
-    dotenv_locations = [
-        Path("/etc/credenza/credenza.env"),
-        Path.home() / "credenza.env",
-        Path("./config/credenza.env"),
-        Path("./credenza.env")
-    ]
-    for fn in dotenv_locations:
-        if fn.is_file():
-            fp = str(fn)
-            env_config.update(dotenv_values(dotenv_path=fp))
-            logger.info(f"Loaded dotenv configuration file from: {fp}")
-            break
-
-    # os.environ overrides .env file
-    env_config.update(os.environ.items())
-
-    # Determine base host
-    host = env_config.get("CONTAINER_HOSTNAME", env_config.get("HOSTNAME"))
-
-    # deferred defaults that depend on configured host
-    env_config.setdefault("CREDENZA_BASE_URL", f"https://{host}/authn")
-    env_config.setdefault("CREDENZA_POST_LOGOUT_REDIRECT_URL", f"https://{host}/")
-
-    _ENV_PREFIX = "CREDENZA_"
-    def decode_json(v):
-        if isinstance(v, str):
-            try:
-                return json.loads(v)
-            except json.JSONDecodeError:
-                return v
-        return v
-    app.config.update({
-        # strip _ENV_PREFIX when copying
-        k[len(_ENV_PREFIX):]: decode_json(v)
-        for k, v in env_config.items()
-        if k.startswith(_ENV_PREFIX)
-    })
-
-    legacy_mode = app.config.get("ENABLE_LEGACY_API", False)
-    if not app.config.get("COOKIE_NAME"):
-        app.config["COOKIE_NAME"] = "credenza" if not legacy_mode else "webauthn"
+    # defaults, then the first credenza.env found, then os.environ (see env_config.py,
+    # which credenza-manage shares so it sees the same settings)
+    app.config.update(read_env_config())
+    app.config["COOKIE_NAME"] = cookie_name(app.config)
 
     # Load JSON realm config
     oidc_config_path = app.config.get("OIDC_IDP_PROFILES_FILE", "config/oidc_idp_profiles.json")
@@ -125,7 +72,14 @@ def load_config(app):
     # Optional client registry (OAuth2/RS/M2M) config
     logger.debug(f"Registered client authentication adapters: {set(list_adapters().keys())}")
     client_registry_path = app.config.get("CLIENT_REGISTRY_FILE", "config/client_registry.json")
+    # stamp first: if the file changes while it loads, the next reload check picks it up
+    app.config["_CLIENT_REGISTRY_STAMP"] = client_registry_stamp(client_registry_path)
     app.config["CLIENT_REGISTRY"] = load_client_registry(client_registry_path)
+    app.config["CLIENT_REGISTRY_RELOAD_INTERVAL"] = parse_reload_interval(
+        app.config.get("CLIENT_REGISTRY_RELOAD_INTERVAL"))
+    if app.config["CLIENT_REGISTRY_RELOAD_INTERVAL"]:
+        logger.info(f"Client registry reload enabled: checking {client_registry_path} "
+                    f"every {app.config['CLIENT_REGISTRY_RELOAD_INTERVAL']:g} s")
 
     _default_realm = app.config.get("DEFAULT_REALM")
     if _default_realm:
@@ -150,6 +104,11 @@ def load_config(app):
     else:
         app.config["TRUSTED_ISSUERS"] = []
 
+    # Resolve the session data encryption key (environment, else a key file provisioned out of
+    # band); fails startup when encryption is on and there is no key
+    if app.config.get("ENCRYPT_SESSION_DATA", False):
+        app.config["ENCRYPTION_KEY"] = resolve_encryption_key(app.config)
+
     # Load the claim map
     app.config["IDP_CLAIM_MAPS"] = build_realm_claim_maps(app.config.get("OIDC_IDP_PROFILES"))
 
@@ -160,8 +119,14 @@ def load_config(app):
         cls_path = prof.get("session_augmentation_provider")
         if not cls_path:
             cls_path = default_provider
-        provider_map[realm] = import_string(cls_path)()
+        provider_map[realm] = import_string(cls_path)(realm)
     app.config["SESSION_AUGMENTATION_PROVIDERS"] = provider_map
+
+    # Per-realm audit attribute selectors (ADR-0012); a malformed block fails startup
+    app.config["AUDIT_ATTRIBUTE_SELECTORS"] = build_realm_attribute_selectors(app.config["OIDC_IDP_PROFILES"])
+
+    # Per-realm session lifetime caps; a malformed block fails startup
+    app.config["SESSION_MAX_LIFETIMES"] = parse_session_max_lifetime(app.config["OIDC_IDP_PROFILES"])
 
     # Load secrets hashers
     register_default_hashers()
@@ -173,7 +138,16 @@ def init_logging(app):
     accessible. Falls back to a stderr StreamHandler when syslog is disabled or
     unavailable (local dev, Docker without rsyslog). Never adds both: that would
     duplicate every log line when mod_wsgi also forwards stderr to syslog.
+
+    Idempotent: existing handlers are dropped first. create_app() can run more than
+    once in a process -- mod_wsgi retries a failed script import on every request --
+    and without this each attempt adds another handler, multiplying every subsequent
+    line and burying the traceback that caused the retry.
     """
+    for handler in list(logger.handlers):
+        logger.removeHandler(handler)
+        handler.close()
+
     syslog_active = False
     if app.config.get("APP_USE_SYSLOG", True):
         syslog_socket = "/dev/log"
@@ -198,23 +172,6 @@ def init_logging(app):
 
     logger.propagate = False
     logger.setLevel(logging.DEBUG if app.config.get("CREDENZA_DEBUG", app.config.get("DEBUG", False)) else logging.INFO)
-
-def load_serialized_kwargs(input_kwargs):
-   if not input_kwargs:
-      return {}
-
-   if isinstance(input_kwargs, dict):
-       return input_kwargs
-
-   try:
-      parsed = json.loads(input_kwargs)
-      if not isinstance(parsed, dict):
-         logger.warning(f"Serialized kwargs should be a JSON object; got {type(parsed).__name__}; using empty dict")
-         return {}
-      return parsed
-   except Exception as e:
-      logger.warning(f"Invalid JSON in serialized kwargs={input_kwargs!r}; using empty dict: {e}")
-      return {}
 
 def create_app():
     app = Flask(__name__)
@@ -245,10 +202,9 @@ def create_app():
 
     @app.after_request
     def apply_secure_headers(response):
-        if app.config["COOKIE_NAME"] in request.cookies:
-            response.headers["Cache-Control"] = "private, no-store, must-revalidate"
-            response.headers["Pragma"] = "no-cache"
-        return response
+        has_cookie = app.config["COOKIE_NAME"] in request.cookies
+        has_auth = "Authorization" in request.headers
+        return set_auth_cache_headers(response, has_cookie, has_auth)
 
     @app.after_request
     def add_rid(resp):
@@ -276,27 +232,12 @@ def create_app():
     init_audit_logger(use_syslog=app.config.get("AUDIT_USE_SYSLOG", True))
     app.config["OIDC_CLIENT_FACTORY"] = OIDCClientFactory(app.config["OIDC_IDP_PROFILES"])
 
-    # To encrypt or not to encrypt (session data)
-    encrypt_session_data = app.config.get("ENCRYPT_SESSION_DATA", False)
-    if encrypt_session_data and app.config.get("ENCRYPTION_KEY"):
-        app.config["CRYPTO_CODEC"] = AESGCMCodec(key=app.config["ENCRYPTION_KEY"])
-    else:
-        app.config["CRYPTO_CODEC"] = None
-        if encrypt_session_data:
-            encrypt_session_data = False
-            logging.warning("Encryption of session data is disabled due to missing encryption key")
-
-    # Create the storage backend and instantiate the session store
-    storage_backend = create_storage_backend(app.config.get("STORAGE_BACKEND", "memory"),
-                                             url=app.config.get("STORAGE_BACKEND_URL"),
-                                             **load_serialized_kwargs(app.config.get("STORAGE_BACKEND_KWARGS")))
-
-    app.config["SESSION_STORE"] = SessionStore(
-        storage_backend,
-        ttl=app.config.get("SESSION_TTL", 2100),
-        crypto_codec=app.config["CRYPTO_CODEC"] if encrypt_session_data == True else None
-    )
-    logger.debug(f"Encrypt session store data: {encrypt_session_data}")
+    # The session store: backend and encryption from the configuration, built the same way
+    # credenza-manage builds it. load_config() has already resolved the key, and failed startup
+    # when encryption is on without one, so session data is never silently stored in the clear.
+    app.config["SESSION_STORE"] = create_session_store(app.config, app.config.get("ENCRYPTION_KEY"))
+    app.config["CRYPTO_CODEC"] = app.config["SESSION_STORE"].crypto_codec
+    logger.debug(f"Encrypt session store data: {app.config.get('ENCRYPT_SESSION_DATA', False)}")
 
     # Register REST API blueprints
     app.register_blueprint(session_blueprint)
