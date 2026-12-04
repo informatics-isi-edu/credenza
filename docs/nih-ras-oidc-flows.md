@@ -13,7 +13,8 @@ identity provider, for two distinct client experiences:
 It is written to illustrate Credenza's compliance and compatibility with the NIH RAS
 OpenID Provider (OP): PKCE, single-use authorization codes with atomic consumption,
 assurance-level (IAL2 / AAL2) enforcement, nonce binding, the handling of RAS-specific claims
-(`federated_identities_ial2` and the GA4GH Passport), and the audit trail that ties a RAS
+(`federated_identities_ial2`, and the GA4GH Passport when a deployment requests it), and the
+audit trail that ties a RAS
 transaction (`txn`) to a Credenza session.
 
 > **Environment: RAS STAGING only.** Every flow, configuration value, and captured
@@ -86,7 +87,7 @@ The upstream relationship is declared as a realm in `oidc_idp_profiles.json`. Th
     "discovery_url": "https://stsstg.nih.gov/.well-known/openid-configuration",
     "userinfo_url": "https://stsstg.nih.gov/openid/connect/v1.1/userinfo",
     "logout_url": "https://authtest.nih.gov/siteminderagent/smlogout.asp",
-    "scopes": "openid email profile federated_identities_ial2 ga4gh_passport_v1",
+    "scopes": "openid email profile federated_identities_ial2",
     "scope_expected_claims": {
       "profile": ["name", "preferred_username", "federated_identities_ial2"]
     },
@@ -130,7 +131,7 @@ deferred augmentation (Sec. 3.3):
 | Setting                                                 | Compliance / compatibility role                                                                                                                                                                                                                     |
 |---------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `discovery_url`                                         | RFC 8414 / OIDC Discovery. Credenza fetches the RAS `authorization_endpoint`, `token_endpoint`, `jwks_uri`, etc. at startup; no endpoints are hardcoded.                                                                                            |
-| `scopes`                                                | Requested upstream scope set. `federated_identities_ial2` triggers RAS to return IAL2-verified linked identities. `ga4gh_passport_v1` makes RAS return the user's GA4GH Passport (Sec. 6.1), which Credenza stores but does not yet interpret.      |
+| `scopes`                                                | Requested upstream scope set. `federated_identities_ial2` triggers RAS to return IAL2-verified linked identities. The example does not request the GA4GH Passport; adding `ga4gh_passport_v1` would make RAS return it (Sec. 6.1).                 |
 | `scope_expected_claims`                                 | Declares which claims each scope must yield. Drives the **userinfo fallback** (Sec. 3.3): if the ID token omits `federated_identities_ial2`, Credenza fetches it from the RAS `userinfo_url`.                                                       |
 | `required_acr`                                          | **Assurance enforcement.** Login is rejected unless the ID token `acr` claim contains *all* listed URIs (AAL2 **and** IAL2).                                                                                                                        |
 | `request_offline_access_scope_in_device_flow` = `false` | Credenza does not append the `offline_access` *scope* upstream. RAS keys refresh-token issuance off the `access_type=offline` parameter (still sent in the device flow), not this scope, so device sessions do receive a refresh token (Sec. 4.3).  |
@@ -272,14 +273,16 @@ the very end (Sec. 3.4):
 1. Looks up `authn_request_ctx` by `state`.
 2. Exchanges the RAS code at the RAS token endpoint, presenting the **upstream**
    `code_verifier` (PKCE on the Credenza<->RAS leg).
-3. Validates the RAS **ID token signature** and the **nonce** binding.
+3. Validates the RAS **ID token signature** and the **nonce** binding. Only the signing
+   algorithms the provider advertises are accepted, never `none` or an HMAC algorithm, and the
+   provider's key set is fetched again when a token names an unknown key.
 4. **UserInfo fallback** -- `get_missing_scope_claims()` checks the ID token against
    `scope_expected_claims`. The ID token never carries `federated_identities_ial2`, so for
    RAS this fires on every login.
    - Credenza calls the RAS `userinfo_url`, with the RAS access token as bearer, and writes a
      `userinfo_fetched` audit event carrying the RAS `txn`.
-   - Every claim the ID token lacks is merged into userinfo, including `passport_jwt_v11` when
-     `ga4gh_passport_v1` is requested (Sec. 6.1).
+   - Every claim the ID token lacks is merged into userinfo, including `passport_jwt_v11` if
+     the realm requests `ga4gh_passport_v1` (Sec. 6.1).
 5. **ACR enforcement** -- `check_acr(userinfo, required_acr)` returns any missing assurance
    URIs. A non-empty result writes a `login_acr_rejected` audit event (with the presented `acr`
    and an identity snapshot) and returns `403 Insufficient authentication assurance level`.
@@ -294,14 +297,18 @@ the very end (Sec. 3.4):
      (Sec. 7).
 7. **Deferred augmentation** -- when the realm's provider sets `defer_augmentation`, augmentation
    runs now, after the session exists. `RasDerivaErmrestSessionAugmentationProvider` then:
-   - runs its ERMrest role queries as the user, with the new session key;
+   - runs its ERMrest role queries as the user, with the new session key. Each query carries
+     `Deriva-Client-Context: {"cid":"credenza"}`, so ERMrest's request log tells these lookups
+     apart from the user's own requests;
    - adds each result to the session's `roles` claim as a principal string, such as
      `tag:<host>,2026:role/Member`. ERMrest and hatrac match ACLs against these principals.
    - A failed query contributes no roles (fail closed), and the other queries still apply.
 
    A browser USER session holds no RAS refresh token, so its roles are fixed for the life of the
    session. A DEVICE session's roles are recomputed after each automatic token refresh by the
-   background worker, and on an explicit `PUT /session?refresh_upstream=true` (Sec. 4.3).
+   background worker, and on an explicit `PUT /session?refresh_upstream=true` (Sec. 4.3). When a
+   change has to take effect sooner, an operator ends the user's sessions on the Credenza host
+   (`credenza-manage session revoke`, Sec. 7); the next login gets the current roles.
 
 ### 3.4 Step 3 -- session delivery (where A1 and A2 diverge)
 
@@ -429,7 +436,8 @@ Without `ENABLE_LEGACY_API`, `GET /session` returns Credenza's identity model:
 
 `POST /introspect` renders the same identity model, with these differences:
 - `iss` is Credenza's base URL, `aud` is the token's bound resources, and the other RFC 7662
-  fields are added.
+  fields are added, including `client_id`, the registered client the token was issued to.
+- Only a registered confidential client, authenticating with its credentials, may call it.
 - It adds any extra claims the calling client lists in its `introspection_include_claims`.
 - It never returns other stored userinfo, such as `passport_jwt_v11`, `txn` or `acr`.
 
@@ -556,10 +564,6 @@ nonce are cleared from the record.
 >
 > _This refresh-token behavior is confirmed against RAS **staging** (`stsstg.nih.gov`);
 > production (`sts.nih.gov`) behavior should be validated before relying on it there._
->
-> _Proposed (ADR-0007, not implemented): opt-in refresh tokens for derived sessions, plus a
-> three-tier wall-clock cap that would replace the fixed 14-day default for RAS device
-> sessions._
 
 **Background refresh and dead-grant eviction.** A per-process background worker
 (`refresh/refresh_worker.py`) keeps DEVICE-session access tokens fresh by exchanging the
@@ -649,8 +653,7 @@ Both flows persist a server-side session record (encrypted at rest, AES-GCM) key
 opaque session key. It holds the RAS tokens, the realm, session type, allowed resources, and
 lifetime metadata. It also holds the raw RAS userinfo, which includes:
 - `federated_identities_ial2`;
-- `passport_jwt_v11`, when `ga4gh_passport_v1` is requested (it was not when this capture was
-  made);
+- `passport_jwt_v11`, only if the realm requests `ga4gh_passport_v1` (the example does not);
 - any `roles` added by augmentation.
 
 The record is the only place the raw userinfo lives. Downstream services see it only through
@@ -790,18 +793,18 @@ or the `LEGACY_IDENTITY_DETAIL` opt-in.
 
 ### 6.1 GA4GH Passport
 
-With `ga4gh_passport_v1` in `scopes`, RAS returns the user's GA4GH Passport as the
-`passport_jwt_v11` claim of the v1.1 userinfo response. The userinfo fallback (Sec. 3.3, step 4)
-merges it into the session's userinfo. When `federated_identities_ial2` is also granted, the
-Passport carries a linked-identity Visa, plus any dbGaP authorization Visas the user holds.
+The example realm does not request the Passport, so RAS issues none to Credenza. Requesting it is
+a configuration change: with `ga4gh_passport_v1` in `scopes`, RAS returns the user's GA4GH
+Passport as the `passport_jwt_v11` claim of the v1.1 userinfo response, and the userinfo fallback
+(Sec. 3.3, step 4) merges it into the session's userinfo. When `federated_identities_ial2` is also
+granted, the Passport carries a linked-identity Visa, plus any dbGaP authorization Visas the user
+holds.
 
-Credenza does not parse the Passport or its Visas. It plays no part in any access decision, it is
-never written to the audit log, and no Credenza endpoint returns it.
-
-The scope is requested so that a future consumer can read the Passport from the stored userinfo
-without a configuration change. The natural consumer is an augmentation provider that turns
-Visas into session roles. `RasDerivaErmrestSessionAugmentationProvider` composes through the
-MRO, so such parsing added to `RasSessionAugmentationProvider` applies to it unchanged.
+A requested Passport is stored server-side only. Credenza does not parse it or its Visas, it plays
+no part in any access decision, it is never written to the audit log, and no Credenza endpoint
+returns it. Turning Visas into session permissions is the job of an augmentation provider; none
+does so today. `RasDerivaErmrestSessionAugmentationProvider` composes through the MRO, so such
+parsing added to `RasSessionAugmentationProvider` would apply to it unchanged.
 
 ---
 
@@ -817,6 +820,7 @@ Credenza session and to what that session did:
 | `login` / `device_login`                           | session created                                   | `session_id`, `txn`, `acr`, `expires_at` and the absolute limit, identity snapshot (`preferred_username`, `full_name`, `email`, linked `identities`, and `identity_provider`: `login.gov` or `id.me`) |
 | `session_updated`, `access_token_refreshed`        | session extended / tokens refreshed               | `session_id`; `txn` of the refreshed token where present                                                                                                                                              |
 | `logout`, `session_evicted_refresh_failures`       | session ends                                      | `session_id`                                                                                                                                                                                          |
+| `session_revoked_by_operator`                      | an operator ends sessions (`credenza-manage`)     | `session_id`, subject (`iss` / `sub` / `identity`), `client_id`, `selected_by`, `operator`                                                                                                            |
 
 - **Session end.** No event is written when a session times out. Its end time is derived: the
   `expires_at` on `login` / `device_login` and on the latest `session_updated`, capped by the absolute
@@ -849,18 +853,20 @@ latest `session_attributes_updated` record at or before T.
 | Single-use authorization codes                                  | `set_authorization_code(ttl=300)` + atomic `consume_authorization_code`                                                                                                                                                       | `rest/login.py`, `session_store.py`                                                   |
 | Replay protection (read-and-delete)                             | `GETDEL` / `DELETE ... RETURNING` per backend                                                                                                                                                                                 | `storage/backends/*`                                                                  |
 | Nonce binding                                                   | generated per login, validated in `validate_id_token`                                                                                                                                                                         | `rest/login.py`, `rest/device.py`                                                     |
+| ID token signature                                              | only the provider's advertised algorithms (never `none` or HMAC); key set refetched on an unknown key id                                                                                                                      | `api/auth/oidc_client.py`                                                             |
 | Assurance enforcement (IAL2 + AAL2)                             | `required_acr` + `check_acr`; `403` on shortfall                                                                                                                                                                              | `api/common/util.py`                                                                  |
 | Exact redirect-URI matching                                     | `allowed_redirect_uris` at `/authorize`; re-checked at `/token`                                                                                                                                                               | `rest/authorize.py`, `rest/token.py`                                                  |
 | RAS identity claims                                             | `federated_identities_ial2` scope + UserInfo fallback + `RasSessionAugmentationProvider`                                                                                                                                      | `ras_provider.py`                                                                     |
 | Device grant (RFC 8628)                                         | `device_code`/`user_code`, `interval`, `slow_down`, `authorization_pending`, `expired_token`                                                                                                                                  | `rest/device.py`, `rest/token.py`                                                     |
 | No upstream token leakage                                       | downstream bearer = opaque Credenza session key                                                                                                                                                                               | `rest/token.py`                                                                       |
 | No upstream claim passthrough                                   | `GET /session` and `POST /introspect` render a fixed identity model (`session_identity_claims`); introspection extras only via per-client `introspection_include_claims`                                                      | `rest/session.py`, `rest/introspect.py`                                               |
-| GA4GH Passport                                                  | `ga4gh_passport_v1` requested; Passport stored server-side, not interpreted, never returned or logged                                                                                                                         | `oidc_idp_profiles.json`, `rest/introspect.py`                                        |
+| GA4GH Passport                                                  | not requested in the example realm; if a realm requests `ga4gh_passport_v1`, the Passport is stored server-side, not interpreted, never returned or logged                                                                     | `oidc_idp_profiles.json`, `rest/introspect.py`                                        |
 | Authentication-to-session traceability                          | RAS `txn` + `session_id` + identity snapshot on `login` / `device_login`; `txn` on `userinfo_fetched` and refreshes                                                                                                           | `rest/login.py`, `rest/device.py`, `telemetry/audit/`                                 |
 | Catalog-held roles                                              | `RasDerivaErmrestSessionAugmentationProvider` role queries (deferred augmentation) add ACL principals to `roles`                                                                                                              | `deriva_provider.py`                                                                  |
 | Session cookie hardening (A1)                                   | cookie holds only the opaque session key (no RAS tokens/claims); `HttpOnly`, `Secure`, `SameSite=Lax`; tokens held server-side (AES-GCM at rest)                                                                              | `rest/login.py`                                                                       |
 | Token revocation peculiarity                                    | `skip_token_revocation` (RAS has no standard RFC 7009 endpoint)                                                                                                                                                               | `oidc_idp_profiles.json`                                                              |
 | Refresh rotation + dead-grant eviction                          | rotated refresh token persisted each cycle; worker evicts on terminal OAuth error or after `MAX_REFRESH_FAILURES` (`session_evicted_refresh_failures`)                                                                        | `refresh/refresh_worker.py`, `api/common/util.py`                                     |
+| Operator session end                                            | `credenza-manage session revoke` ends a user's or client's sessions at once; one `session_revoked_by_operator` audit event per session                                                                                         | `credenza/manage.py`                                                                  |
 | Concurrent refresh safety                                       | per-session locks serialize refresh, extension and delete, so a rotated refresh token is never spent twice; augmentation runs with the lock released; a deleted session is never written back (`update_session` orphan guard) | `api/session/storage/session_lock.py`, `refresh/refresh_worker.py`, `rest/session.py` |
 
 ---
@@ -878,22 +884,7 @@ latest `session_attributes_updated` record at or before T.
 | `/device/verify/{user_code}`              | GET     | Upstream   | User verification -> RAS login                                                                                    |
 | `/device/callback`                        | GET     | Upstream   | RAS OIDC redirect handler (device)                                                                                |
 | `/session`                                | GET/PUT | Downstream | Session introspection / extension                                                                                 |
-| `/introspect`                             | POST    | Downstream | RFC 7662 token introspection (resource servers); fixed identity model + per-client `introspection_include_claims` |
+| `/introspect`                             | POST    | Downstream | RFC 7662 token introspection for authenticated confidential clients (resource servers); fixed identity model, `client_id`, per-client `introspection_include_claims` |
+| `/revoke`                                 | POST    | Downstream | RFC 7009 token revocation, by the client the token was issued to                                                  |
 | `/logout`                                 | GET     | Downstream | Session termination                                                                                               |
 
-
----
-
-## 10. Proposed changes affecting these flows
-
-None of these is implemented.
-
-- **ADR-0009 (legacy API retirement).** Proposes retiring `ENABLE_LEGACY_API`. The A1 path
-  depends on it, because webauthn consumers read the legacy `client` / `attributes` shape of
-  `GET /session` (Sec. 3.6). Every DERIVA consumer must migrate before A1 can drop it.
-- **ADR-0011 (step-up role assumption).** Roles marked `Manual_Assume` are excluded from the
-  login-time role queries (Sec. 2). Under the proposal they would be held only after a time-boxed
-  step-up through a forced RAS re-authentication. This depends on RAS honoring `prompt=login`
-  / `max_age=0`, which has not been verified.
-- **ADR-0007 (refreshable derived sessions).** Changes how RAS device-session lifetime is capped
-  (Sec. 4.3).
