@@ -165,6 +165,11 @@ def introspect_token():
         "token_type": "Bearer",
         "scope": " ".join(get_effective_scopes(session)),
     })
+    # RFC 7662 client_id: the client the token was issued to, so a resource server can
+    # apply per-client policy. Omitted for sessions not issued through a registered client.
+    issued_to = session.issued_to_client()
+    if issued_to:
+        response["client_id"] = issued_to
 
     audit_event(
         "introspect_token_active",

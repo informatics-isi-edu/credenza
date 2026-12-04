@@ -65,7 +65,9 @@ be returned as active.
 An active response carries a fixed set of claims and nothing else from the upstream IdP:
 
 - RFC 7662 fields: `active`, `iss` (Credenza's `BASE_URL`), `sub`, `aud` (the token's bound
-  resources), `exp`, `iat`, `token_type`, `scope`.
+  resources), `exp`, `iat`, `token_type`, `scope`, and `client_id`, the registered client the
+  token was issued to (omitted for a session not issued through one, such as a browser login).
+  A resource server can apply per-client policy with it.
 - Credenza's identity model, the same one `GET /session` renders, with each claim resolved
   through the realm's claim map: `preferred_username`, `full_name`, `email`, `email_verified`,
   `id` (`<upstream iss>/<sub>`), `userid` (when present), `groups`, `roles`, `identities`.

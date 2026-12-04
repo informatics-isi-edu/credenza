@@ -31,7 +31,7 @@ from credenza.api.auth.client.adapters.adapter import (
 from credenza.api.auth.client.client_registry import ClientRegistry, ClientRecord
 from credenza.api.common.errors import OAuthError
 from credenza.api.common.rate_limit import FixedWindowJitterLimiter
-from credenza.api.session.storage.session_store import SessionStore, SessionType
+from credenza.api.session.storage.session_store import SessionStore, SessionType, ISSUED_TO_CLIENT
 
 
 # ---------------------------------------------------------------------------
@@ -261,6 +261,34 @@ def test_introspect_active_includes_rfc7662_fields(app, client, live_token):
     assert "iat" in body
     assert body["token_type"] == "Bearer"
     assert "scope" in body
+
+
+def test_introspect_client_id_names_the_issuing_client(app, client, store):
+    """client_id is the client the token was issued to, not the introspecting client."""
+    _set_registry(app, _make_confidential_client("rs"))
+    now = int(time.time())
+    skey, _ = store.create_session(
+        session_id=store.generate_session_id(),
+        session_type=SessionType.USER,
+        access_token=store.generate_session_key(),
+        scopes="openid",
+        realm="default",
+        userinfo={"sub": "user42"},
+        allowed_resources=["https://rs.example.com"],
+        expires_at=now + 3600,
+        session_ttl=3600,
+        metadata={ISSUED_TO_CLIENT: "claude-connector"},
+    )
+    body = client.post("/introspect", data={"client_id": "rs", "token": skey}).get_json()
+    assert body["active"] is True
+    assert body["client_id"] == "claude-connector"
+
+
+def test_introspect_client_id_omitted_without_an_issuing_client(app, client, live_token):
+    _set_registry(app, _make_confidential_client("rs"))
+    body = client.post("/introspect", data={"client_id": "rs", "token": live_token}).get_json()
+    assert body["active"] is True
+    assert "client_id" not in body
 
 
 def test_introspect_iss_is_credenza_not_idp(app, client, live_token):

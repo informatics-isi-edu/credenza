@@ -42,7 +42,7 @@ MIN_RESOURCE_LEN = 3
 # Credenza's identity model (rest/session.py:session_identity_claims). A client's
 # introspection_include_claims may not name any of these.
 INTROSPECTION_RESERVED_CLAIMS = frozenset({
-    "active", "iss", "sub", "aud", "exp", "iat", "token_type", "scope",
+    "active", "iss", "sub", "aud", "exp", "iat", "token_type", "scope", "client_id",
     "preferred_username", "full_name", "email", "email_verified", "id", "userid",
     "groups", "roles", "identities",
 })
