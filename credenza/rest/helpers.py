@@ -28,10 +28,12 @@ import threading
 from typing import Optional, Mapping
 from flask import Response, request, jsonify, abort, current_app, make_response, g
 from publicsuffix2 import get_sld
-from ..telemetry import audit_event
+from ..telemetry import audit_event, audit_identity
 from ..api.auth.client.client_registry import (
     ClientRegistry, ClientRecord, DEFAULT_CLIENT_AUTH_MAX_SESSION_TTL, load_client_registry
 )
+from ..api.auth.client.claim_requirements import unmet_claims
+from ..api.common.claim_mapper import get_claim_map_for_realm
 from ..api.auth.client.adapters.adapter import ProofContext, AdapterResult, AdapterAuthError, AdapterError
 from ..api.common import client_ip
 from ..api.common.errors import OAuthError
@@ -190,6 +192,33 @@ def validate_client(client_registry:ClientRegistry, proof_context:ProofContext):
         abort(401, description=OAuthError.UNAUTHORIZED_CLIENT)
 
     return client_rec
+
+
+def client_claims_unmet(client_rec: Optional[ClientRecord], userinfo: Optional[dict],
+                        realm: Optional[str]) -> list:
+    """Names of the claims in client_rec.required_claims that userinfo does not satisfy.
+
+    Empty when the client has no requirement (or there is no client record) or the
+    subject satisfies it. The one check behind every stage that issues a token to a
+    client (ADR-0002 Addendum A): the login callbacks and /token.
+    """
+    if client_rec is None or not client_rec.required_claims:
+        return []
+    claim_map = get_claim_map_for_realm(realm, current_app.config.get("IDP_CLAIM_MAPS"))
+    return unmet_claims(client_rec.required_claims, userinfo or {}, claim_map)
+
+
+def audit_client_claims_denied(client_rec: ClientRecord, userinfo: Optional[dict], realm: Optional[str],
+                               stage: str, unmet: list, **fields) -> None:
+    """Record a refusal by client_claims_unmet(): the claim names that failed, never their values."""
+    audit_event("client_claims_denied",
+                request_id=get_request_id(),
+                client_id=client_rec.client_id,
+                realm=realm,
+                **audit_identity(userinfo, realm),
+                stage=stage,
+                unmet_claims=unmet,
+                **fields)
 
 
 def validate_grant_type(proof_context: ProofContext, client_rec: Optional[ClientRecord]) -> GrantType:

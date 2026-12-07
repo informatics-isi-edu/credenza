@@ -228,6 +228,47 @@ def test_device_callback_success(client, app, store, monkeypatch, frozen_time, f
     assert session.session_metadata.system.get(ISSUED_TO_CLIENT) == flow_client_id
 
 
+@pytest.mark.parametrize("groups, admitted", [
+    ([{"id": "https://auth.example.org/group-a"}], True),
+    ([{"id": "https://auth.example.org/other"}], False),
+])
+def test_device_callback_client_required_claims(client, app, store, monkeypatch, frozen_time, groups, admitted):
+    """ADR-0002 Addendum A: the device login refuses a subject the flow's client does not admit."""
+    rec = ClientRecord(client_id="cli-app", public=True,
+                       allowed_grant_types=["urn:ietf:params:oauth:grant-type:device_code"],
+                       required_claims={"groups": ["https://auth.example.org/group-a"]},
+                       denied_message="Ask the administrators.")
+    app.config["CLIENT_REGISTRY"] = ClientRegistry(version="1", clients={"cli-app": rec})
+    store.set_device_flow("DRC", {
+        "realm": app.config["DEFAULT_REALM"],
+        "redirect_uri": f"{app.config['BASE_URL']}/device/callback",
+        "nonce": "N1",
+        "code_verifier": "CV1",
+        "refresh": False,
+        "client_id": "cli-app",
+    }, ttl=60)
+    stub = StubDeviceClient(tokens={"id_token": "idtok", "access_token": "acc", "scope": "openid",
+                                    "expires_at": frozen_time + 300},
+                            userinfo={"sub": "u", "email": "u@example.com", "groups": groups}, scope="openid")
+    monkeypatch.setattr(app.config["OIDC_CLIENT_FACTORY"], "get_client", lambda realm, native_client=True: stub)
+    provider = app.config["SESSION_AUGMENTATION_PROVIDERS"].get("test")
+    monkeypatch.setattr(provider, "process_additional_tokens", lambda t, now: {})
+    monkeypatch.setattr(provider, "enrich_userinfo", lambda ui, ext: EnrichmentResult())
+
+    resp = client.get("/device/callback", query_string={"code": "c", "state": "DRC"})
+    flow = store.get_device_flow("DRC")
+    if admitted:
+        assert resp.status_code == 200
+        assert flow["session_key"]
+        assert not flow.get("denied")
+    else:
+        assert resp.status_code == 403
+        assert "Ask the administrators." in resp.get_data(as_text=True)
+        assert flow["denied"] is True and flow["verified"] is True
+        assert flow["session_key"] is None
+        assert store.list_session_ids() == []
+
+
 def test_device_callback_deferred_augmentation(app, base_session, monkeypatch):
     store = app.config["SESSION_STORE"]
     device_code = "test-device-code"

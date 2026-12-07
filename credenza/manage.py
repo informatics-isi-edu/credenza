@@ -112,6 +112,8 @@ FIELD_TYPES = {
     "require_consent": "boolean",
     "consent_display_name": "string",
     "consent_labels": "object of strings",
+    "required_claims": "object",
+    "denied_message": "string",
 }
 SETTABLE_FIELDS = tuple(FIELD_TYPES)
 # operator metadata this tool maintains (ignored by the server)

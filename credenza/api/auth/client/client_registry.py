@@ -24,6 +24,7 @@ from ...common.validators import validate_bounded
 from ...common.util import validate_resource_string, normalize_str_list
 from ...common.grant_type import GrantType
 from ..client import DEFAULT_CLIENT_AUTH_MAX_SESSION_TTL, DEFAULT_CLIENT_AUTH_MAX_ABSOLUTE_LIFETIME
+from .claim_requirements import validate_required_claims
 from .adapters.adapter import (
     AdapterConfig,
     AdapterInterface,
@@ -230,6 +231,12 @@ class ClientRecord:
     consent_display_name: str = ""
     consent_labels: Dict[str, str] = field(default_factory=dict)
 
+    # Per-client claim requirement (ADR-0002 Addendum A): claim name -> required value or
+    # list of accepted values; see claim_requirements.py. denied_message is plain text shown
+    # on the page that refuses a subject who does not satisfy it.
+    required_claims: Dict[str, Any] = field(default_factory=dict)
+    denied_message: str = ""
+
     # Fingerprint of static client config (computed by loader)
     fingerprint: Optional[str] = None
 
@@ -307,6 +314,12 @@ class ClientRecord:
                 f"introspection always emits: {reserved}"
             )
         object.__setattr__(self, "introspection_include_claims", include_claims)
+
+        # validate required_claims (any claim name; see claim_requirements.py)
+        object.__setattr__(self, "required_claims",
+                           validate_required_claims(self.required_claims, self.client_id))
+        if not isinstance(self.denied_message, str):
+            raise ValueError(f"denied_message for client={self.client_id} must be a string")
 
     @property
     def adapter_name(self) -> str:
@@ -561,6 +574,9 @@ def load_client_registry(path: str, *, missing_ok: bool = True) -> ClientRegistr
             require_consent=bool(spec.get("require_consent", False)),
             consent_display_name=str(spec.get("consent_display_name") or ""),
             consent_labels={str(k): str(v) for k, v in consent_labels_spec.items()},
+            # not "or {}": a wrong-typed value such as [] must reach the validator and fail
+            required_claims=spec.get("required_claims", {}),
+            denied_message=spec.get("denied_message", ""),
         )
 
         # Compute fingerprint for static portions and attach it (dataclasses.replace returns a new instance)

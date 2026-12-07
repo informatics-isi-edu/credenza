@@ -11,6 +11,8 @@ Decision Date: 2026-03-12
 |------------|----------|----------------------------------------------------------------------------------------|
 | 2026-03-12 | Proposed | Initial draft covering authorization and delegation consent design                     |
 | 2026-03-31 | Accepted | Implementation complete; architecture section updated to reflect actual implementation |
+| 2026-12-07 | Proposed | Addendum A (section 10): per-client claim requirements, checked before consent          |
+| 2026-12-07 | Proposed | Addendum A implemented on `ras_compat`; section 10 updated to match                    |
 
 ---
 
@@ -393,3 +395,220 @@ preserves all existing behavior for first-party clients, and surfaces
 delegation capability information at the point of authorization rather
 than retroactively. The underlying token exchange policy and enforcement
 model is unchanged.
+
+---
+
+## 10. Addendum A: Per-Client Claim Requirements
+
+**Status:** Proposed, 2026-12-07; implemented on `ras_compat`.
+
+### 10.1 Context
+
+Some clients should be usable only by part of a realm's users: members of a group,
+holders of a role, accounts from one issuer, or any other attribute the session carries. A public client such as a Claude custom connector or Claude Code is a typical
+case: anyone can enter its `client_id`, so registering it does not limit who uses it.
+
+Credenza has no way to say this today, so the limit has to live in the resource server.
+The DERIVA MCP server has one (`DERIVA_MCP_CLIENT_REQUIRED_CLAIMS`): it compares the
+claims in the `/introspect` response with a per-client requirement and refuses tokens that
+do not match. That works, but it refuses too late. Credenza completes the login, shows the
+consent page and issues a token; the resource server then rejects the token, and the
+client can only report a generic failure. Claude Code, for example, says "Got new
+credentials, but <server> rejected them on reconnect". The person is never told that
+their account lacks a required group.
+
+Keeping the requirement in both places, so Credenza can refuse early and the resource
+server can still check, puts the same group list in two configurations that can drift
+apart. A drift fails safe (the stricter list wins), but a looser Credenza list brings the
+unexplained failure back.
+
+### 10.2 Decision
+
+1. A client registration MAY carry `required_claims`, naming any claims the session's
+   userinfo carries, not only groups. Credenza is the single place this requirement is
+   configured and enforced for that client.
+2. Credenza checks it after the upstream login and session augmentation, in both login
+   callbacks: the authorization code callback (before the consent check and before a code
+   is issued) and the device flow callback. A person who does not satisfy it sees a page
+   in the browser that says so.
+3. Credenza checks it again when `/token` issues a token to the client, whatever the
+   grant type, using the same function. Every way a client obtains a token passes the
+   check, including grants added later (such as ADR-0007 refresh tokens).
+4. A resource-server rule such as the DERIVA MCP server's stays optional. It is for
+   deployments where the resource's operator does not control the Credenza client
+   registry. Where the same operator controls both, the requirement is configured in
+   Credenza only.
+
+### 10.3 New ClientRecord Fields
+
+```python
+required_claims: dict[str, Any] = {}   # claim name -> required value or list of accepted values
+denied_message: str = ""               # plain text shown on the refusal page
+```
+
+`required_claims` uses the matching rules of the DERIVA MCP server's rule, so a
+requirement can move between the two unchanged:
+
+- Each key is a claim name, resolved from the session's userinfo through the realm's
+  claim map (the same resolution `/introspect` uses for `introspection_include_claims`).
+  Any name works: `groups`, `roles` (including Keycloak's `realm_access.roles` through
+  its preset), `email`, `iss`, or a claim an augmentation provider adds. A name the
+  claim map does not know is read from userinfo directly.
+- Several keys must all match (AND).
+- A list of required values matches if any one is present (OR).
+- A claim value that is a list matches if it contains a required value.
+- A claim entry that is an object with an `id` (a group or role entry) is compared by its
+  `id`.
+- A missing or empty claim never matches.
+- Required values are strings, integers or booleans. A boolean matches only a boolean
+  (`true` does not match `1`).
+
+The registry loader refuses a requirement that cannot be met or is ambiguous: a value
+that is not an object, an empty claim name, an empty list, an empty string, a nested
+list, an object value or a float.
+
+Example:
+
+```json
+"required_claims": {
+  "groups": ["https://auth.globus.org/<group-uuid>"],
+  "roles": ["curator", "admin"]
+},
+"denied_message": "This application is limited to the project's curators. To request access, contact the project administrators."
+```
+
+An empty or absent `required_claims` means no requirement; existing clients are
+unaffected. `credenza-manage` gets both fields in its field types: `required_claims` as
+an object, `denied_message` as a string. `credenza-manage client add` does not need new
+options; `set-field` covers both, and the registry validation it runs before writing
+applies the loader's checks.
+
+### 10.4 Insertion Points
+
+**Login callback.** In `login.py` `callback()`, in the OAuth branch, after
+`audit_session_attributes()` (augmentation, deferred or not, has run, so groups are
+present) and before the consent check:
+
+```
+IDP authenticates user
+  -> callback()
+  -> session created, augmentation complete
+  -> [oauth flow?]
+       -> [client has required_claims?] --(no)--> consent check (section 4.1) -> code
+                |
+               yes
+                -> [userinfo satisfies required_claims?] --(yes)--> consent check -> code
+                                |
+                               no
+                                -> delete the new session
+                                -> audit client_claims_denied
+                                -> render refusal page (403)
+```
+
+Checking before consent means a person who will be refused is not first asked to approve
+the delegation. No authorization code or pending-consent record is created for them.
+
+**Device flow callback.** In `device.py` `device_callback()`, after augmentation, against
+the client the device flow was started for. On a mismatch the new session ends, the flow
+is marked denied (it stays verified, so the user code cannot be completed again by
+another account), and the refusal page is shown without a return link. The polling
+client then receives `access_denied` (RFC 8628 section 3.5).
+
+**Token issuance.** In `token.py`, in every grant handler, before the token is returned:
+
+| Grant                | Subject checked                                                 | On a mismatch                                   |
+|----------------------|-----------------------------------------------------------------|-------------------------------------------------|
+| `authorization_code` | the session created at the callback                             | session ends; `invalid_grant`                   |
+| `device_code`        | the session created at the device callback                      | session and flow end; `access_denied`           |
+| `token_exchange`     | the subject token's session, against the exchanging client     | `invalid_grant`; the subject's session is kept  |
+| `client_credentials` | the service subject (the client's `additional_claims` and the adapter's claims) | `invalid_grant`                 |
+
+For `authorization_code` and `device_code` this repeats the login check against the same
+session; it matters when the requirement changed in between, and it means no grant can
+skip the check.
+
+The check is one function, `client_claims_unmet(client_rec, userinfo, realm)` in
+`rest/helpers.py`, used at every point; the matching itself is in
+`api/auth/client/claim_requirements.py`.
+
+### 10.5 Refusal Page
+
+The page uses the consent page's template and styling. It shows:
+
+- The client's `consent_display_name` (or its `client_id`).
+- A plain statement that the signed-in account is not authorized to use this
+  application.
+- The signed-in identity, so a person who used the wrong account can tell.
+- `denied_message`, if set, as plain text (escaped).
+- For the authorization code flow, a "Return to application" link to the redirect URI
+  the client sent (already checked against `allowed_redirect_uris` at `/authorize`) with
+  `error=access_denied`, an `error_description`, and the original `state`, so the client
+  receives a standard OAuth error instead of waiting for a callback that never comes. The
+  device flow page has no link; the polling client learns of the refusal from `/token`.
+
+The page does not list the required claims or their values. It is served with status 403.
+
+### 10.6 Groups Are Fixed at Login
+
+User sessions created by the OAuth branch of the callback are `SessionType.USER`; the
+background worker re-runs augmentation only for device sessions. The groups the check
+reads are therefore those captured at login. A person removed from a group keeps the
+session, and any token already issued from it, until the session ends; for these clients
+`max_session_ttl_seconds` bounds that. The `/token` check does not change this, since it
+reads the same session. Revocation within a session is a separate problem and is not
+addressed here.
+
+### 10.7 Audit
+
+`client_claims_denied`, with `client_id`, the subject's identifiers (`audit_identity`:
+`iss`, `sub`, `identity`), `realm`, `stage` (`login` or `token`), `unmet_claims` (the
+claim names that failed, never their values), the `session_id` (or `base_session_id` for
+token exchange), and `grant_type` at the token stage. At the login stage the `login` or
+`device_login` event for the same session precedes it.
+
+### 10.8 Moving a Requirement from a Resource Server to Credenza
+
+1. Set `required_claims` (and `denied_message`) on the client and restart or reload
+   Credenza.
+2. Leave the resource server's rule in place until every session issued before step 1
+   has ended (the client's `max_session_ttl_seconds`).
+3. Remove the resource server's rule.
+
+### 10.9 Acceptance Criteria
+
+- A client without `required_claims` behaves exactly as before.
+- A person who satisfies the requirement goes through consent (if required) and gets a
+  code, as before.
+- A person who does not satisfy it sees the refusal page, never the consent page; no code,
+  pending-consent record or session remains.
+- The "Return to application" link delivers `error=access_denied` with the original
+  `state` to the registered redirect URI.
+- The device flow callback refuses the same way; the polling client receives
+  `access_denied` and the user code cannot be completed again.
+- `/token` refuses every grant (section 10.4 table) when the subject does not satisfy
+  the client's requirement, including a requirement changed between code issuance and
+  redemption.
+- Matching follows section 10.3 for any claim name, including group and role objects
+  compared by `id`, claims resolved through a realm's claim map, and a missing claim
+  never matching.
+- The registry loader refuses the malformed requirements listed in section 10.3.
+- `credenza-manage client set-field` accepts both fields with type checking.
+- `client_claims_denied` is emitted at both stages without claim values.
+
+### 10.10 Consequences
+
+**Positive:**
+
+- One configuration per client, in the client registry.
+- A refused person is told why, in the browser, at the moment of login.
+- The client receives a standard OAuth error.
+- New grant types inherit the check through the `/token` path.
+
+**Negative:**
+
+- On hosts where Credenza enforces the requirement, no second component checks it; a
+  Credenza defect in this check is not caught downstream. The tests in section 10.9
+  carry that weight.
+- The requirement is evaluated against login-time groups (section 10.6).
+- The page shows `denied_message` as written; a misleading message is an operator error
+  Credenza cannot detect.

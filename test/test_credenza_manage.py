@@ -640,7 +640,21 @@ def test_set_and_unset_field(run, registry):
     assert code == 0 and "not set" in err
 
 
+def test_set_required_claims_and_denied_message(run, registry):
+    run("client", "add", "svc")
+    requirement = {"groups": ["https://auth.example.org/group-a"], "roles": "curator"}
+    assert run("client", "set-field", "svc", "required_claims", json.dumps(requirement))[0] == 0
+    assert run("client", "set-field", "svc", "denied_message", '"Ask the administrators."')[0] == 0
+    entry = read(registry)["clients"]["svc"]
+    assert entry["required_claims"] == requirement
+    assert entry["denied_message"] == "Ask the administrators."
+
+
 @pytest.mark.parametrize("field, value, message", [
+    ("required_claims", '["groups"]', "must be a JSON object"),
+    ("required_claims", '{"groups": []}', "fails registry validation"),
+    ("required_claims", '{"groups": [{"id": "x"}]}', "fails registry validation"),
+    ("denied_message", '["x"]', "must be a JSON string"),
     ("adapter", '{"name": "client_secret", "client_secret": "x"}', "update --adapter"),
     ("created_at", '"2020-01-01T00:00:00Z"', "maintained by credenza-manage"),
     ("max_session_tll_seconds", "60", "unknown client field"),

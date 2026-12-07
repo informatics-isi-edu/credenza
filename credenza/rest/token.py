@@ -37,6 +37,8 @@ from .helpers import (
     route_label,
     ip_rate_limited,
     rate_limit_principal_key,
+    client_claims_unmet,
+    audit_client_claims_denied,
     GrantType
 )
 
@@ -273,6 +275,9 @@ def _handle_client_credentials_grant(proof_ctx: ProofContext,
     # Build the userinfo dict: start from the subject, merge client and adapter additional claims.
     userinfo = merge_userinfo({"sub": sub}, client_rec, adapter_additional_claims)
 
+    if not _client_claims_satisfied(client_rec, userinfo, client_rec.realm, GrantType.CLIENT_CREDENTIALS):
+        abort(400, description=OAuthError.INVALID_GRANT)
+
     sid = store.generate_session_id()
     skey, session = store.create_session(
         session_id=sid,
@@ -404,6 +409,11 @@ def _handle_authorization_code_grant(proof_ctx: ProofContext,
                     session_id=session_id)
         abort(400, description=OAuthError.INVALID_GRANT)
 
+    if not _client_claims_satisfied(client_rec, session.userinfo, session.realm, GrantType.AUTHORIZATION_CODE,
+                                    session_id=session_id):
+        end_session(session_id, session)
+        abort(400, description=OAuthError.INVALID_GRANT)
+
     session_key = store.get_session_key_for_session_id(session_id)
     if not session_key:
         audit_event("token_authz_code_session_key_missing",
@@ -498,6 +508,12 @@ def _handle_device_code_grant(proof_ctx: ProofContext,
     flow["last_poll_at"] = now
     store.set_device_flow(device_code, flow, store.get_device_flow_ttl(device_code))
 
+    # Refused at the device callback for not satisfying the client's required_claims
+    # (ADR-0002 Addendum A); already audited there.
+    if flow.get("denied"):
+        store.delete_device_flow(device_code)
+        return jsonify({"error": "access_denied"}), 400
+
     # Authorization still pending
     if not flow.get("verified") or not flow.get("session_key"):
         return jsonify({"error": "authorization_pending"}), 400
@@ -511,6 +527,11 @@ def _handle_device_code_grant(proof_ctx: ProofContext,
         return jsonify({"error": "expired_token"}), 400
 
     store.delete_device_flow(device_code)
+
+    if not _client_claims_satisfied(client_rec, session.userinfo, session.realm, GrantType.DEVICE_CODE,
+                                    session_id=sid):
+        end_session(sid, session)
+        return jsonify({"error": "access_denied"}), 400
 
     expires_in = max(0, session.expires_at - int(time.time()))
 
@@ -653,6 +674,11 @@ def _handle_token_exchange_grant(proof_ctx: ProofContext,
     userinfo = dict(session.userinfo)
     scope_str = " ".join(sorted(final_scopes))
 
+    # The exchanging client's requirement applies to the subject it would act for.
+    if not _client_claims_satisfied(client_rec, userinfo, session.realm, GrantType.TOKEN_EXCHANGE,
+                                    base_session_id=sid):
+        abort(400, description=OAuthError.INVALID_GRANT)
+
     new_sid = store.generate_session_id()
     skey, _ = store.create_session(
         session_id=new_sid,
@@ -688,6 +714,21 @@ def _handle_token_exchange_grant(proof_ctx: ProofContext,
         "expires_in":        ttl,
         "scope":             scope_str,
     })
+
+
+def _client_claims_satisfied(client_rec: Optional[ClientRecord], userinfo: Optional[dict], realm: Optional[str],
+                             grant_type: GrantType, **audit_fields) -> bool:
+    """Apply the client's required_claims (ADR-0002 Addendum A) before a token is issued.
+
+    Every grant calls this, so no way of obtaining a token skips the requirement the
+    login callbacks apply. Audits a refusal; the caller sends the grant's error response.
+    """
+    unmet = client_claims_unmet(client_rec, userinfo, realm)
+    if not unmet:
+        return True
+    audit_client_claims_denied(client_rec, userinfo, realm, "token", unmet,
+                               grant_type=grant_type.value, **audit_fields)
+    return False
 
 
 def _parse_requested_scopes_from_ctx(ctx: ProofContext) -> List[str]:

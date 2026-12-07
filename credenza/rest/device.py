@@ -18,7 +18,16 @@ import logging
 from datetime import datetime, timezone
 from flask import Blueprint, request, jsonify, redirect, abort, current_app, g, render_template_string
 from secrets import token_hex
-from .helpers import perf_logged, adapter_authenticate, GrantType, ip_rate_limited, get_client_registry
+from .helpers import (
+    perf_logged,
+    adapter_authenticate,
+    GrantType,
+    ip_rate_limited,
+    get_client_registry,
+    client_claims_unmet,
+    audit_client_claims_denied
+)
+from .consent import render_claims_denied
 from ..telemetry import audit_event, audit_identity_snapshot
 from ..telemetry.audit.attributes import audit_session_attributes
 from ..api.common.crypto import generate_nonce
@@ -34,6 +43,7 @@ from ..api.common.util import (
     get_missing_scope_claims,
     extract_jwt_txn,
     check_acr,
+    end_session,
     realm_max_lifetime,
     strtobool
 )
@@ -371,6 +381,19 @@ def device_callback():
                 **({"acr": userinfo.get("acr")} if userinfo.get("acr") else {}),
                 **({"txn": txn} if txn else {}))
     audit_session_attributes(session_id, userinfo, realm, trigger="device_login", enrichment=enrichment)
+
+    # Claim requirement (ADR-0002 Addendum A): a subject the client does not admit is told so
+    # here, the session ends, and the polling client receives access_denied.
+    registry = get_client_registry(current_app)
+    client_rec = registry.get(flow["client_id"]) if (registry and flow.get("client_id")) else None
+    unmet = client_claims_unmet(client_rec, userinfo, realm)
+    if unmet:
+        end_session(session_id, session_data)
+        # verified stays True so the user code cannot be completed again by another account
+        flow.update({"denied": True, "session_key": None})
+        store.set_device_flow(device_code, flow, ttl=current_app.config.get("DEVICE_FLOW_TTL", DEVICE_FLOW_TTL))
+        audit_client_claims_denied(client_rec, userinfo, realm, "login", unmet, session_id=session_id)
+        return render_claims_denied(client_rec, userinfo, realm)
 
     return render_template_string(SUCCESS_HTML)
 

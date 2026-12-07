@@ -20,8 +20,14 @@ from datetime import datetime, timezone
 from secrets import token_urlsafe, token_hex
 from urllib.parse import urlencode, quote
 from flask import Blueprint, request, redirect, current_app, make_response, abort, jsonify, g
-from .helpers import get_cookie_domain, perf_logged, get_client_registry
-from .consent import is_consent_needed
+from .helpers import (
+    get_cookie_domain,
+    perf_logged,
+    get_client_registry,
+    client_claims_unmet,
+    audit_client_claims_denied
+)
+from .consent import is_consent_needed, render_claims_denied, access_denied_url
 from ..telemetry import audit_event, audit_identity, audit_identity_snapshot
 from ..telemetry.audit.attributes import audit_session_attributes
 from ..api.session.storage.session_store import TRANSIENT_DATA_TTL, SessionType, ISSUED_TO_CLIENT
@@ -256,11 +262,23 @@ def callback():
         audit_session_attributes(sid, userinfo, realm, trigger="login", enrichment=enrichment)
 
         if is_oauth_flow:
-            # Consent check (ADR-0002): show consent page if client requires it and no
-            # valid consent record exists for this principal + client/resource combination.
             client_id = authn_request_ctx["oauth_client_id"]
             registry = get_client_registry(current_app)
             client_rec = registry.get(client_id) if registry else None
+
+            # Claim requirement (ADR-0002 Addendum A): refuse a subject the client does not
+            # admit before asking for consent; nothing is issued and the new session ends.
+            unmet = client_claims_unmet(client_rec, userinfo, realm)
+            if unmet:
+                end_session(sid, session_data)
+                audit_client_claims_denied(client_rec, userinfo, realm, "login", unmet, session_id=sid)
+                return render_claims_denied(
+                    client_rec, userinfo, realm,
+                    return_url=access_denied_url(authn_request_ctx["oauth_redirect_uri"],
+                                                 authn_request_ctx.get("oauth_state", "")))
+
+            # Consent check (ADR-0002): show consent page if client requires it and no
+            # valid consent record exists for this principal + client/resource combination.
             if client_rec and client_rec.require_consent:
                 iss = userinfo.get("iss", "")
                 principal = f"{iss}/{sub}" if iss else sub

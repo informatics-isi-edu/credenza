@@ -2158,3 +2158,194 @@ def test_token_exchange_per_client_rate_limit_returns_429(app, store):
         })
     assert r2.status_code == 429
     assert r2.get_json()["error"] == "rate_limited"
+
+
+# ---------------------------------------------------------------------------
+# Client required_claims at /token (ADR-0002 Addendum A): every grant applies it
+# ---------------------------------------------------------------------------
+
+_RC_GROUP = "https://auth.example.org/group-a"
+_RC_REQUIREMENT = {"groups": [_RC_GROUP]}
+
+
+def _require(app, client_id, required_claims=None):
+    """Replace a registered client with a copy that carries required_claims."""
+    registry = app.config["CLIENT_REGISTRY"]
+    rec = dataclasses.replace(registry.get(client_id), required_claims=required_claims or _RC_REQUIREMENT)
+    app.config["CLIENT_REGISTRY"] = ClientRegistry(version="1", clients={client_id: rec})
+
+
+def _member_session(store, *, groups, session_type=SessionType.USER):
+    sid = store.generate_session_id()
+    skey, _ = store.create_session(
+        session_id=sid,
+        session_type=session_type,
+        access_token=store.generate_session_key(),
+        userinfo={"sub": "u1", "email": "u@example.com", "groups": groups},
+        realm="test",
+        scopes="openid email",
+        allowed_resources=[_RESOURCE_TC],
+    )
+    return sid, skey
+
+
+def _redeem(c, code):
+    return c.post("/token", data={
+        "client_id":     "authz-client",
+        "grant_type":    "authorization_code",
+        "code":          code,
+        "redirect_uri":  _REDIRECT_URI_TC,
+        "code_verifier": _VERIFIER,
+    })
+
+
+def test_authz_code_required_claims_met(app, store):
+    _make_authz_client(app)
+    _require(app, "authz-client")
+    sid, skey = _member_session(store, groups=[{"id": _RC_GROUP}])
+    code, _ = _store_code(store, session_id=sid, code_challenge=_s256(_VERIFIER), code_challenge_method="S256")
+    with app.test_client() as c:
+        resp = _redeem(c, code)
+    assert resp.status_code == 200
+    assert resp.get_json()["access_token"] == skey
+
+
+def test_authz_code_required_claims_unmet_refused_and_session_ended(caplog, app, store):
+    """A requirement added between code issuance and redemption still applies."""
+    _make_authz_client(app)
+    _require(app, "authz-client")
+    sid, _ = _member_session(store, groups=[{"id": "https://auth.example.org/other"}])
+    code, _ = _store_code(store, session_id=sid, code_challenge=_s256(_VERIFIER), code_challenge_method="S256")
+    with caplog.at_level(logging.INFO), app.test_client() as c:
+        resp = _redeem(c, code)
+    assert resp.status_code == 400
+    assert store.get_session_data(sid) is None
+    [event] = _audit_records(caplog, "client_claims_denied")
+    assert event["stage"] == "token"
+    assert event["grant_type"] == "authorization_code"
+    assert event["unmet_claims"] == ["groups"]
+    assert event["session_id"] == sid
+    assert not _audit_records(caplog, "token_issued_from_authz_code")
+
+
+def test_token_exchange_required_claims_unmet_refused(caplog, app, store):
+    """The exchanging client's requirement applies to the subject it would act for."""
+    _make_exchange_client(app)
+    _require(app, "exchange-client", {"roles": ["curator"]})
+    sid, skey = _member_session(store, groups=[])
+    with caplog.at_level(logging.INFO), app.test_client() as c:
+        resp = c.post("/token", data={
+            "client_id":          "exchange-client",
+            "grant_type":         _TOKEN_EXCHANGE_GRANT,
+            "subject_token":      skey,
+            "subject_token_type": _TOKEN_TYPE_ACCESS,
+            "resource":           _RESOURCE_TC,
+        })
+    assert resp.status_code == 400
+    [event] = _audit_records(caplog, "client_claims_denied")
+    assert event["grant_type"] == _TOKEN_EXCHANGE_GRANT
+    assert event["unmet_claims"] == ["roles"]
+    assert event["base_session_id"] == sid
+    # the subject's own session is not touched
+    assert store.get_session_data(sid) is not None
+
+
+def test_token_exchange_required_claims_met(app, store):
+    _make_exchange_client(app)
+    _require(app, "exchange-client")
+    _, skey = _member_session(store, groups=[{"id": _RC_GROUP}])
+    with app.test_client() as c:
+        resp = c.post("/token", data={
+            "client_id":          "exchange-client",
+            "grant_type":         _TOKEN_EXCHANGE_GRANT,
+            "subject_token":      skey,
+            "subject_token_type": _TOKEN_TYPE_ACCESS,
+            "resource":           _RESOURCE_TC,
+        })
+    assert resp.status_code == 200
+
+
+def _device_flow_for(store, code, skey):
+    store.set_device_flow(code, {
+        "client_id":    DEVICE_CLIENT_ID,
+        "verified":     True,
+        "session_key":  skey,
+        "interval":     0,
+        "last_poll_at": 0,
+    }, ttl=60)
+
+
+def _poll(c, code):
+    return c.post("/token", data={"client_id": DEVICE_CLIENT_ID, "grant_type": DEVICE_GRANT, "device_code": code})
+
+
+def test_device_token_required_claims_unmet_access_denied(caplog, app, store):
+    _make_device_poll_client(app)
+    _require(app, DEVICE_CLIENT_ID)
+    sid, skey = _member_session(store, groups=[], session_type=SessionType.DEVICE)
+    _device_flow_for(store, "rc-device", skey)
+    with caplog.at_level(logging.INFO), app.test_client() as c:
+        resp = _poll(c, "rc-device")
+    assert resp.status_code == 400
+    assert resp.get_json()["error"] == "access_denied"
+    assert store.get_session_data(sid) is None
+    assert store.get_device_flow("rc-device") is None
+    [event] = _audit_records(caplog, "client_claims_denied")
+    assert event["grant_type"] == DEVICE_GRANT
+
+
+def test_device_token_required_claims_met(app, store):
+    _make_device_poll_client(app)
+    _require(app, DEVICE_CLIENT_ID)
+    _, skey = _member_session(store, groups=[{"id": _RC_GROUP}], session_type=SessionType.DEVICE)
+    _device_flow_for(store, "rc-device-ok", skey)
+    with app.test_client() as c:
+        resp = _poll(c, "rc-device-ok")
+    assert resp.status_code == 200
+    assert resp.get_json()["access_token"] == skey
+
+
+def test_device_token_flow_denied_at_callback_returns_access_denied(app, store):
+    _make_device_poll_client(app)
+    store.set_device_flow("rc-denied", {
+        "client_id":    DEVICE_CLIENT_ID,
+        "verified":     True,
+        "denied":       True,
+        "session_key":  None,
+        "interval":     0,
+        "last_poll_at": 0,
+    }, ttl=60)
+    with app.test_client() as c:
+        resp = _poll(c, "rc-denied")
+    assert resp.status_code == 400
+    assert resp.get_json()["error"] == "access_denied"
+    assert store.get_device_flow("rc-denied") is None
+
+
+def _service_client(app, required_claims, additional_claims=None):
+    subj = Subject(provider="client_secret", subject_id="svc-rc")
+    adapter = StubAdapter(result=AdapterResult(subject=subj, additional_claims={},
+                                               auth_context={"type": "client_secret"}), raise_exc=None)
+    rec = make_client_record(
+        "svc-rc",
+        allowed_grant_types=[token_mod.GrantType.CLIENT_CREDENTIALS.value],
+        allowed_resources=["urn:svc:r1"],
+        allowed_scopes=["s1"],
+        default_resources=["urn:svc:r1"],
+        default_scopes=["s1"],
+        adapter_instance=adapter,
+        additional_claims=additional_claims,
+    )
+    rec = dataclasses.replace(rec, required_claims=required_claims)
+    app.config["CLIENT_REGISTRY"] = ClientRegistry(version="1", clients={"svc-rc": rec})
+
+
+def test_client_credentials_required_claims(app):
+    """A service subject's claims (client additional_claims) are checked the same way."""
+    form = {"client_id": "svc-rc", "grant_type": token_mod.GrantType.CLIENT_CREDENTIALS.value}
+    _service_client(app, {"roles": ["ingest"]}, additional_claims={"roles": ["ingest"]})
+    with app.test_client() as c:
+        assert c.post("/token", data=form).status_code == 200
+    _service_client(app, {"roles": ["ingest"]}, additional_claims={"roles": ["read"]})
+    with app.test_client() as c:
+        assert c.post("/token", data=form).status_code == 400

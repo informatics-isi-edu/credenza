@@ -15,11 +15,13 @@
 #
 import time
 import logging
+from typing import Optional
 from secrets import token_urlsafe
 from urllib.parse import urlencode
 from flask import Blueprint, request, redirect, current_app, abort, render_template_string
 
 from ..telemetry import audit_event, audit_identity
+from ..api.common.claim_mapper import get_claim_map_for_realm, resolve_claim
 from ..api.session.storage.session_store import CONSENT_DEFAULT_TTL
 from .helpers import get_client_registry
 
@@ -167,6 +169,116 @@ _CONSENT_TEMPLATE = """\
 </body>
 </html>
 """
+
+
+_CLAIMS_DENIED_TEMPLATE = """\
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Access Not Authorized</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      font-family: system-ui, sans-serif;
+      background: #f5f5f5;
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+      min-height: 100vh;
+      margin: 0;
+      padding: 40px 16px;
+      color: #111;
+    }
+    .card {
+      background: white;
+      border-radius: 8px;
+      box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+      padding: 2rem;
+      width: 100%;
+      max-width: 480px;
+    }
+    .card-header { margin-bottom: 1.25rem; }
+    .card-header h2 { margin: 0 0 4px; font-size: 1.25rem; }
+    .card-header p { margin: 0; color: #555; font-size: 0.875rem; }
+    .section {
+      background: #fef2f2;
+      border: 1px solid #fecaca;
+      border-left: 3px solid #dc2626;
+      border-radius: 6px;
+      padding: 12px 16px;
+      margin-bottom: 12px;
+      font-size: 0.875em;
+      line-height: 1.45;
+      white-space: pre-line;
+      overflow-wrap: break-word;
+    }
+    .account { font-size: 0.875em; color: #555; margin: 0 0 12px; overflow-wrap: break-word; }
+    .actions { margin-top: 1.5rem; }
+    .btn {
+      display: inline-block;
+      padding: 10px 16px;
+      border-radius: 6px;
+      font-size: 0.9em;
+      font-weight: 600;
+      text-decoration: none;
+      background: #fff;
+      color: #333;
+      border: 1px solid #d1d5db;
+    }
+    .btn:hover { background: #f9fafb; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="card-header">
+      <h2>Access not authorized</h2>
+      <p>Your account is not authorized to use <strong>{{ client_name }}</strong>.</p>
+    </div>
+    {% if account %}<p class="account">Signed in as <strong>{{ account }}</strong>. If this is not the account you meant to use, sign out of your identity provider and try again.</p>{% endif %}
+    {% if denied_message %}<div class="section">{{ denied_message }}</div>{% endif %}
+    {% if return_url %}
+    <div class="actions"><a class="btn" href="{{ return_url }}">Return to application</a></div>
+    {% else %}
+    <p class="account">You can close this window.</p>
+    {% endif %}
+  </div>
+</body>
+</html>
+"""
+
+
+def render_claims_denied(client_rec, userinfo: dict, realm: Optional[str], return_url: Optional[str] = None):
+    """The page shown when a subject does not satisfy a client's required_claims.
+
+    Names the client and the signed-in account, shows the client's denied_message as
+    plain text (autoescaped), and never lists the required claims or their values.
+    return_url, when given, carries the OAuth access_denied error back to the client.
+    """
+    claim_map = get_claim_map_for_realm(realm, current_app.config.get("IDP_CLAIM_MAPS"))
+    account = (resolve_claim(userinfo or {}, claim_map, "email")
+               or resolve_claim(userinfo or {}, claim_map, "preferred_username")
+               or audit_identity(userinfo, realm).get("identity"))
+    client_name = client_rec.consent_display_name or client_rec.desc or client_rec.client_id
+    html = render_template_string(
+        _CLAIMS_DENIED_TEMPLATE,
+        client_name=client_name,
+        account=account,
+        denied_message=client_rec.denied_message,
+        return_url=return_url,
+    )
+    return html, 403
+
+
+def access_denied_url(redirect_uri: str, state: str = "") -> str:
+    """redirect_uri carrying an RFC 6749 section 4.1.2.1 access_denied error and the client's state."""
+    params = {"error": "access_denied",
+              "error_description": "The account is not authorized to use this application"}
+    if state:
+        params["state"] = state
+    separator = "&" if "?" in redirect_uri else "?"
+    return f"{redirect_uri}{separator}{urlencode(params)}"
 
 
 def is_consent_needed(store, registry, principal: str, client_id: str, resources: list) -> bool:
