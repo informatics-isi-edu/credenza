@@ -58,7 +58,7 @@ def test_load_client_secret_file_missing(tmp_path, dummy_profile):
 # _fetch_discovery_metadata: non-200 -> HTTPError
 #
 def test_fetch_discovery_metadata_http_error(monkeypatch):
-    monkeypatch.setattr(requests, "get", lambda url: DummyResponse(status_code=404))
+    monkeypatch.setattr(requests, "get", lambda url, timeout=None: DummyResponse(status_code=404))
     with pytest.raises(HTTPError):
         OIDCClient._fetch_discovery_metadata("https://example.com/.well-known/openid-configuration")
 
@@ -117,7 +117,7 @@ def test_load_jwks_success(monkeypatch, dummy_profile, tmp_path):
 
     # stub requests.get for JWKS
     jwk_set = {"keys":[{"kty":"oct","k":"Zm9v"}]}
-    monkeypatch.setattr(requests, "get", lambda uri: DummyResponse(200, jwk_set))
+    monkeypatch.setattr(requests, "get", lambda uri, timeout=None: DummyResponse(200, jwk_set))
 
     dummy_profile["client_secret_file"] = secret
     dummy_profile["jwks_uri"] = "https://issuer/jwks"
@@ -128,7 +128,7 @@ def test_load_jwks_success(monkeypatch, dummy_profile, tmp_path):
     client._jwks_fetched_at = None
 
     client._load_jwks()
-    # JsonWebKey.import_key_set created a jwks object with .keys
+    # KeySet.import_key_set created a key set with .keys
     assert hasattr(client.jwks, "keys")
 
 #

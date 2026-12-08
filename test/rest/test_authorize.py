@@ -20,7 +20,7 @@ from urllib.parse import urlparse, parse_qs
 from credenza.rest import authorize as az
 from credenza.rest import login as lf
 from credenza.api.auth.client.client_registry import ClientRegistry, ClientRecord
-from credenza.api.session.storage.session_store import SessionType
+from credenza.api.session.storage.session_store import SessionType, ISSUED_TO_CLIENT
 
 
 # ---------------------------------------------------------------------------
@@ -387,6 +387,8 @@ def test_callback_oauth_session_has_resources(client, store):
     session = store.get_session_data(sid)
     assert session is not None
     assert _RESOURCE in session.allowed_resources
+    # issued to the OAuth client, so only that client may revoke it (/revoke)
+    assert session.session_metadata.system.get(ISSUED_TO_CLIENT) == "test-client"
 
 
 def test_callback_oauth_state_consumed(client, store):
@@ -413,3 +415,188 @@ def test_callback_regular_flow_unchanged(client, store):
     assert resp.status_code == 302
     assert resp.headers["Location"].endswith("/dashboard")
     assert "credenza-test" in resp.headers.get("Set-Cookie", "")
+
+
+# ===========================================================================
+# redirect_uri_allowed -- RFC 8252 sec. 7.3 loopback port exception
+# ===========================================================================
+
+@pytest.fixture
+def app_ctx(app):
+    """App context so redirect_uri_allowed can read current_app.config."""
+    with app.app_context():
+        yield app
+
+
+def test_redirect_exact_match(app_ctx):
+    assert az.redirect_uri_allowed("https://client.example/cb",
+                                   ["https://client.example/cb"]) is True
+
+
+def test_redirect_no_match_rejected(app_ctx):
+    assert az.redirect_uri_allowed("https://evil.example/cb",
+                                   ["https://client.example/cb"]) is False
+
+
+def test_redirect_loopback_port_floats(app_ctx):
+    # Registered with one port; request arrives on a different (ephemeral) port.
+    assert az.redirect_uri_allowed("http://localhost:49321/callback",
+                                   ["http://localhost:8080/callback"]) is True
+
+
+def test_redirect_loopback_config_without_port(app_ctx):
+    # Registry entry omits the port entirely; any loopback port still matches.
+    assert az.redirect_uri_allowed("http://localhost:8080/callback",
+                                   ["http://localhost/callback"]) is True
+
+
+def test_redirect_loopback_ipv4_literal(app_ctx):
+    assert az.redirect_uri_allowed("http://127.0.0.1:5555/callback",
+                                   ["http://127.0.0.1:8080/callback"]) is True
+
+
+def test_redirect_loopback_ipv6_literal(app_ctx):
+    assert az.redirect_uri_allowed("http://[::1]:5555/callback",
+                                   ["http://[::1]:8080/callback"]) is True
+
+
+def test_redirect_loopback_path_mismatch_rejected(app_ctx):
+    assert az.redirect_uri_allowed("http://localhost:49321/evil",
+                                   ["http://localhost:8080/callback"]) is False
+
+
+def test_redirect_loopback_host_token_not_aliased(app_ctx):
+    # Registered "localhost" must not match requested "127.0.0.1"; RFC keeps them distinct.
+    assert az.redirect_uri_allowed("http://127.0.0.1:8080/callback",
+                                   ["http://localhost:8080/callback"]) is False
+
+
+def test_redirect_loopback_https_scheme_rejected(app_ctx):
+    # The exception is http-only; an https loopback gets no port flexibility.
+    assert az.redirect_uri_allowed("https://localhost:49321/callback",
+                                   ["https://localhost:8080/callback"]) is False
+
+
+def test_redirect_non_loopback_port_still_exact(app_ctx):
+    # Non-loopback hosts get no port flexibility -- exact match still required.
+    assert az.redirect_uri_allowed("https://client.example:9999/cb",
+                                   ["https://client.example/cb"]) is False
+
+
+def test_redirect_flag_off_reverts_to_exact(app):
+    with app.app_context():
+        app.config["LOOPBACK_REDIRECT_ANY_PORT"] = False
+        # Port mismatch now rejected.
+        assert az.redirect_uri_allowed("http://localhost:49321/callback",
+                                       ["http://localhost:8080/callback"]) is False
+        # Exact match still accepted.
+        assert az.redirect_uri_allowed("http://localhost:8080/callback",
+                                       ["http://localhost:8080/callback"]) is True
+
+
+def test_authorize_loopback_port_accepted(client):
+    """/authorize accepts a loopback redirect on a different port than registered."""
+    rec = _make_client_rec(allowed_redirect_uris=["http://localhost:8080/callback"])
+    reg = ClientRegistry(version="1", clients={"test-client": rec})
+    client.application.config["CLIENT_REGISTRY"] = reg
+    p = _base_params(redirect_uri="http://localhost:49321/callback")
+    resp = client.get("/authorize", query_string=p)
+    assert resp.status_code == 302
+    assert "idp.example/auth" in resp.headers["Location"]
+
+
+def test_authorize_loopback_path_mismatch_rejected(client):
+    """/authorize still rejects a loopback redirect whose path is not registered."""
+    rec = _make_client_rec(allowed_redirect_uris=["http://localhost:8080/callback"])
+    reg = ClientRegistry(version="1", clients={"test-client": rec})
+    client.application.config["CLIENT_REGISTRY"] = reg
+    p = _base_params(redirect_uri="http://localhost:49321/evil")
+    resp = client.get("/authorize", query_string=p)
+    assert resp.status_code == 400
+
+# ===========================================================================
+# /callback OAuth branch: client required_claims (ADR-0002 Addendum A)
+# ===========================================================================
+
+_GROUP = "https://auth.example.org/group-a"
+
+
+def _audit_records(caplog, event):
+    return [r.msg for r in caplog.records if isinstance(r.msg, dict) and r.msg.get("event") == event]
+
+
+def _with_requirement(client, **fields):
+    rec = _make_client_rec(required_claims={"groups": [_GROUP]}, **fields)
+    client.application.config["CLIENT_REGISTRY"] = ClientRegistry(version="1", clients={"test-client": rec})
+    return rec
+
+
+def _login_as(client, monkeypatch, userinfo):
+    stub = StubOIDCClient(tokens={"id_token": "id.tok", "access_token": "at", "scope": "openid email"},
+                          userinfo=userinfo)
+    monkeypatch.setattr(client.application.config["OIDC_CLIENT_FACTORY"], "get_client", lambda r, **kw: stub)
+
+
+def test_callback_required_claims_met_issues_code(client, store, monkeypatch):
+    _with_requirement(client)
+    _login_as(client, monkeypatch, {"sub": "u1", "email": "u@example.com",
+                                    "groups": [{"id": _GROUP, "display_name": "Group A"}]})
+    _store_oauth_ctx(store, client.application, "rc-met")
+    resp = client.get("/callback?code=x&state=rc-met")
+    assert resp.status_code == 302
+    assert "code" in parse_qs(urlparse(resp.headers["Location"]).query)
+
+
+def test_callback_required_claims_unmet_shows_refusal(client, store, monkeypatch, caplog):
+    _with_requirement(client, consent_display_name="Example Connector",
+                      denied_message="Ask the project administrators for access.")
+    _login_as(client, monkeypatch, {"sub": "u1", "email": "u@example.com",
+                                    "groups": [{"id": "https://auth.example.org/other"}]})
+    _store_oauth_ctx(store, client.application, "rc-unmet")
+    sessions_before = set(store.list_session_ids())
+
+    with caplog.at_level("INFO"):
+        resp = client.get("/callback?code=x&state=rc-unmet")
+
+    assert resp.status_code == 403
+    page = resp.get_data(as_text=True)
+    assert "Example Connector" in page
+    assert "u@example.com" in page
+    assert "Ask the project administrators for access." in page
+    assert _GROUP not in page  # the requirement itself is never shown
+    # the return link carries access_denied and the client's state to its redirect URI
+    assert f'href="{_REDIRECT_URI}?error=access_denied' in page
+    assert "state=client-state-xyz" in page
+    # no session survives and no code was issued
+    assert set(store.list_session_ids()) == sessions_before
+    [event] = _audit_records(caplog, "client_claims_denied")
+    assert event["client_id"] == "test-client"
+    assert event["stage"] == "login"
+    assert event["unmet_claims"] == ["groups"]
+    assert _GROUP not in str(event)
+    assert not _audit_records(caplog, "authorization_code_issued")
+
+
+def test_callback_required_claims_checked_before_consent(client, store, monkeypatch):
+    _with_requirement(client, require_consent=True)
+    _login_as(client, monkeypatch, {"sub": "u1", "email": "u@example.com"})
+    _store_oauth_ctx(store, client.application, "rc-consent")
+    resp = client.get("/callback?code=x&state=rc-consent")
+    assert resp.status_code == 403
+    assert "/authorize/consent" not in resp.headers.get("Location", "")
+
+
+def test_callback_denied_message_is_escaped(client, store, monkeypatch):
+    _with_requirement(client, denied_message="<script>alert(1)</script>")
+    _login_as(client, monkeypatch, {"sub": "u1", "email": "u@example.com"})
+    _store_oauth_ctx(store, client.application, "rc-escape")
+    page = client.get("/callback?code=x&state=rc-escape").get_data(as_text=True)
+    assert "<script>" not in page
+    assert "&lt;script&gt;" in page
+
+
+def test_callback_client_without_requirement_unaffected(client, store, monkeypatch):
+    _login_as(client, monkeypatch, {"sub": "u1", "email": "u@example.com"})
+    _store_oauth_ctx(store, client.application, "rc-none")
+    resp = client.get("/callback?code=x&state=rc-none")
+    assert resp.status_code == 302

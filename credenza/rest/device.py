@@ -18,17 +18,33 @@ import logging
 from datetime import datetime, timezone
 from flask import Blueprint, request, jsonify, redirect, abort, current_app, g, render_template_string
 from secrets import token_hex
-from .helpers import perf_logged, adapter_authenticate, GrantType, ip_rate_limited
-from ..telemetry import audit_event
+from .helpers import (
+    perf_logged,
+    adapter_authenticate,
+    GrantType,
+    ip_rate_limited,
+    get_client_registry,
+    client_claims_unmet,
+    audit_client_claims_denied
+)
+from .consent import render_claims_denied
+from ..telemetry import audit_event, audit_identity_snapshot
+from ..telemetry.audit.attributes import audit_session_attributes
 from ..api.common.crypto import generate_nonce
 from ..api.common.errors import OAuthError
-from ..api.session.storage.session_store import SessionType
+from ..api.session.storage.session_store import SessionType, ISSUED_TO_CLIENT
 from ..api.auth.client.adapters.adapter import ProofContext
 from ..api.common.util import (
     get_realm,
     get_effective_scopes,
     get_request_resource_args,
     augment_session,
+    enrich_userinfo_from_endpoint,
+    get_missing_scope_claims,
+    extract_jwt_txn,
+    check_acr,
+    end_session,
+    realm_max_lifetime,
     strtobool
 )
 
@@ -55,7 +71,7 @@ def start_device_flow():
 
     # RFC 8628 compliance: require client_id and validate against registry when available.
     client_id = request.form.get("client_id") or request.args.get("client_id")
-    client_registry = current_app.config.get("CLIENT_REGISTRY")
+    client_registry = get_client_registry(current_app)
 
     if client_registry is not None:
         if not client_id:
@@ -249,26 +265,77 @@ def device_callback():
         logger.error(f"{msg}: {e}")
         abort(400, description=msg)
 
-    # Determine refresh expiration
+    # Fallback to IDP userinfo endpoint if the ID token is missing key claims.
+    # Same logic as the browser login path -- opt out per realm with skip_userinfo_fallback: true.
+    profile = current_app.config["OIDC_IDP_PROFILES"].get(realm, {})
+    if not profile.get("skip_userinfo_fallback"):
+        missing = get_missing_scope_claims(
+            profile.get("scopes", ""),
+            userinfo,
+            profile.get("scope_expected_claims"),
+        )
+        if missing:
+            logger.debug(
+                "userinfo fallback triggered for realm=%s sub=%s missing=%s",
+                realm, userinfo.get("sub"), missing,
+            )
+            userinfo = enrich_userinfo_from_endpoint(
+                client,
+                tokens.get("access_token"),
+                userinfo,
+                missing,
+                realm=realm,
+                sub=userinfo.get("sub"),
+            )
+
+    # ACR assertion: reject login if the ID token does not meet configured assurance requirements.
+    required_acr = profile.get("required_acr")
+    if required_acr:
+        failed_acr = check_acr(userinfo, required_acr)
+        if failed_acr:
+            audit_event("device_login_acr_rejected",
+                        realm=realm,
+                        **audit_identity_snapshot(userinfo, realm),
+                        acr=userinfo.get("acr"),
+                        failed_requirements=failed_acr)
+            abort(403, description="Insufficient authentication assurance level")
+
+    # Determine the session's lifetime. The absolute lifetime is the upstream refresh token's
+    # lifetime (0 or None from the IdP means "not stated", so fall back to MAX_REFRESH_TOKEN_LIFETIME
+    # days), never longer than the realm's device-session cap.
     now = int(time.time())
     absolute_session_lifetime_secs = tokens.get("refresh_expires_in")
-    # 0 generally indicates "no expiry" (dubious) and None isn't helpful, so fall back to the configured value or default
     if not absolute_session_lifetime_secs:
-        # default to 14 days if not configured
         absolute_session_lifetime_secs = current_app.config.get("MAX_REFRESH_TOKEN_LIFETIME", 14) * 86400
-        absolute_expires_at = now + absolute_session_lifetime_secs
-    else:
-        absolute_expires_at = now + absolute_session_lifetime_secs
+    device_cap = realm_max_lifetime(realm, "device")
+    if device_cap:
+        absolute_session_lifetime_secs = min(absolute_session_lifetime_secs, device_cap)
+    absolute_expires_at = now + absolute_session_lifetime_secs
+
+    # With automatic refresh the worker keeps the upstream tokens alive, so the session lasts its
+    # absolute lifetime. Without it, the session lasts only as long as the upstream access token:
+    # it does not slide on use (session_ttl 0), and only an upstream refresh the client asks for
+    # extends it (see refresh_access_token), never past the absolute lifetime.
+    auto_refresh = bool(flow.get("refresh", False))
+    session_ttl = None
+    expires_at = absolute_expires_at
+    if not auto_refresh:
+        session_ttl = 0
+        token_expires_at = _upstream_token_expires_at(tokens, now)
+        if token_expires_at:
+            expires_at = min(token_expires_at, absolute_expires_at)
 
     metadata = {
-        "allow_automatic_refresh":  flow.get("refresh", False),
+        "allow_automatic_refresh":  auto_refresh,
         "offline_access_granted":   offline_granted,
         "access_token_expires_at":  tokens.get("expires_at"),
         "refresh_token_expires_at": absolute_expires_at
     }
+    if flow.get("client_id"):
+        metadata[ISSUED_TO_CLIENT] = flow["client_id"]
 
     # Augment the session, if applicable
-    userinfo, additional_tokens = augment_session(tokens, realm, userinfo, metadata)
+    userinfo, additional_tokens, enrichment = augment_session(tokens, realm, userinfo, metadata)
 
     session_id = store.generate_session_id()
     session_key, session_data = store.create_session(
@@ -283,8 +350,9 @@ def device_callback():
         allowed_resources=flow.get("allowed_resources",[]),
         metadata=metadata,
         additional_tokens=additional_tokens,
-        expires_at=absolute_expires_at,
-        absolute_session_lifetime_secs = absolute_session_lifetime_secs
+        expires_at=expires_at,
+        session_ttl=session_ttl,
+        absolute_session_lifetime_secs=absolute_session_lifetime_secs
     )
 
     flow.update({"verified": True, "session_key": session_key, "nonce": None, "code_verifier": None})
@@ -292,26 +360,51 @@ def device_callback():
 
     if metadata.get("augmentation_deferred", False):
         g.session_key = session_key
-        userinfo, additional_tokens = augment_session(tokens, realm, userinfo, metadata)
+        userinfo, additional_tokens, enrichment = augment_session(tokens, realm, userinfo, metadata)
         metadata.pop("augmentation_deferred", None)
         session_data.userinfo = userinfo
         session_data.additional_tokens = additional_tokens
         store.update_session(session_id, session_data)
 
-    sub = userinfo.get("sub")
-    user = userinfo.get("email")
-    logger.info(f"Device login successful for user {user} ({sub}) with session id {session_id} on realm {realm}")
+    identity = audit_identity_snapshot(userinfo, realm)
+    txn = extract_jwt_txn(tokens.get("access_token", ""))
+    logger.info(f"Device login successful for {identity['identity']} with session id {session_id} on realm {realm}")
     audit_event("device_login",
                 session_id=session_id,
-                user=user,
-                sub=sub,
+                **identity,
                 scopes=get_effective_scopes(session_data),
                 allowed_resources=session_data.allowed_resources,
                 realm=realm,
                 offline_access=offline_granted,
-                refresh_expires_at=datetime.fromtimestamp(session_data.absolute_expires_at, timezone.utc).isoformat())
+                expires_at=datetime.fromtimestamp(session_data.expires_at, timezone.utc).isoformat(),
+                refresh_expires_at=datetime.fromtimestamp(session_data.absolute_expires_at, timezone.utc).isoformat(),
+                **({"acr": userinfo.get("acr")} if userinfo.get("acr") else {}),
+                **({"txn": txn} if txn else {}))
+    audit_session_attributes(session_id, userinfo, realm, trigger="device_login", enrichment=enrichment)
+
+    # Claim requirement (ADR-0002 Addendum A): a subject the client does not admit is told so
+    # here, the session ends, and the polling client receives access_denied.
+    registry = get_client_registry(current_app)
+    client_rec = registry.get(flow["client_id"]) if (registry and flow.get("client_id")) else None
+    unmet = client_claims_unmet(client_rec, userinfo, realm)
+    if unmet:
+        end_session(session_id, session_data)
+        # verified stays True so the user code cannot be completed again by another account
+        flow.update({"denied": True, "session_key": None})
+        store.set_device_flow(device_code, flow, ttl=current_app.config.get("DEVICE_FLOW_TTL", DEVICE_FLOW_TTL))
+        audit_client_claims_denied(client_rec, userinfo, realm, "login", unmet, session_id=session_id)
+        return render_claims_denied(client_rec, userinfo, realm)
 
     return render_template_string(SUCCESS_HTML)
+
+
+def _upstream_token_expires_at(tokens: dict, now: int):
+    """Absolute expiry of the upstream access token in a token response, or None if not stated."""
+    if tokens.get("expires_at"):
+        return int(tokens["expires_at"])
+    if tokens.get("expires_in"):
+        return now + int(tokens["expires_in"])
+    return None
 
 
 SUCCESS_HTML = \

@@ -19,8 +19,15 @@ import pytest
 import requests
 from types import SimpleNamespace
 from authlib.integrations.requests_client import OAuth2Session
-from authlib.jose import jwt
-from credenza.api.auth.oidc_client import OIDCClientFactory, OIDCClient, _claims_summary
+from joserfc import jwt
+from joserfc.errors import (
+    BadSignatureError, ExpiredTokenError, InvalidClaimError, InvalidKeyIdError, MissingClaimError,
+    UnsupportedAlgorithmError,
+)
+from joserfc.jwk import ECKey, RSAKey
+from credenza.api.auth.oidc_client import (
+    OIDCClientFactory, OIDCClient, _claims_summary, DEFAULT_IDP_HTTP_TIMEOUT, id_token_signing_algs,
+)
 
 # Shared profile fixtures
 @pytest.fixture
@@ -103,7 +110,7 @@ class DummySession:
         self._status = status_code
         self._exc = exc
 
-    def revoke_token(self, url, token, token_type_hint):
+    def revoke_token(self, url, token, token_type_hint, **kwargs):
         if self._exc:
             raise self._exc
         return SimpleNamespace(status_code=self._status)
@@ -142,28 +149,166 @@ def test_fetch_userinfo(client, monkeypatch):
     ui = client.fetch_userinfo("tk")
     assert ui["sub"] == "u1"
 
-class DummyClaims(dict):
-    def validate(self, leeway=120):
-        # no-op
-        return None
+# ID token validation, with tokens really signed by a test IdP's keys
 
-def test_validate_id_token(client, monkeypatch):
-    monkeypatch.setattr(client, "_load_jwks", lambda: None)
-    # Patch jwt.decode to return a DummyClaims
-    claims_data = {
-        "sub": "u",
-        "iss": client.issuer,
-        "aud": [client.client_id],
-        "exp": time.time() + 10,
-        "iat": time.time(),
-    }
-    monkeypatch.setattr(
-        jwt, "decode",
-        lambda token, key, claims_options: DummyClaims(claims_data)
-    )
+RSA_KEY = RSAKey.generate_key(2048, parameters={"kid": "rsa-1"})
+ROTATED_RSA_KEY = RSAKey.generate_key(2048, parameters={"kid": "rsa-2"})
+EC_KEY = ECKey.generate_key("P-256", parameters={"kid": "ec-1"})
+NONCE = "nonce-1"
 
-    result = client.validate_id_token("token")
-    assert result["sub"] == "u"
+
+@pytest.fixture
+def idp(discovery_response, monkeypatch):
+    """A test IdP: discovery metadata and a JWK set (state["keys"]), counting JWKS fetches."""
+    state = {"meta": dict(discovery_response), "keys": [RSA_KEY], "jwks_fetches": 0}
+
+    def fake_get(url, *args, **kwargs):
+        if url.endswith(".well-known/openid-configuration"):
+            body = state["meta"]
+        elif url == state["meta"]["jwks_uri"]:
+            state["jwks_fetches"] += 1
+            body = {"keys": [k.as_dict(private=False) for k in state["keys"]]}
+        else:
+            raise ValueError(f"Unexpected URL {url}")
+        return SimpleNamespace(status_code=200, json=lambda: body, raise_for_status=lambda: None)
+    monkeypatch.setattr(requests, "get", fake_get)
+    return state
+
+
+def idp_client(profile_file, **profile):
+    return OIDCClient(dict({"client_secret_file": profile_file,
+                            "discovery_url": "https://issuer/.well-known/openid-configuration"}, **profile))
+
+
+def id_token(key=RSA_KEY, alg="RS256", **overrides):
+    """An ID token signed with key; an override of None drops that claim."""
+    now = int(time.time())
+    claims = {"iss": "https://issuer", "sub": "user-1", "aud": "cid", "exp": now + 300, "iat": now,
+              "nonce": NONCE}
+    claims.update(overrides)
+    claims = {k: v for k, v in claims.items() if v is not None}
+    return jwt.encode({"alg": alg, "kid": key.kid}, claims, key, algorithms=[alg])
+
+
+def test_validate_id_token_returns_the_claims(idp, profile_file):
+    claims = idp_client(profile_file).validate_id_token(id_token(), NONCE)
+    assert claims["sub"] == "user-1" and claims["aud"] == "cid"
+
+
+def test_validate_id_token_audience_list(idp, profile_file):
+    client = idp_client(profile_file)
+    assert client.validate_id_token(id_token(aud=["other", "cid"]), NONCE)["sub"] == "user-1"
+    with pytest.raises(InvalidClaimError):
+        client.validate_id_token(id_token(aud=["other"]), NONCE)
+
+
+@pytest.mark.parametrize("overrides, error", [
+    ({"iss": "https://elsewhere"}, InvalidClaimError),
+    ({"aud": "other"}, InvalidClaimError),
+    ({"sub": None}, MissingClaimError),
+    ({"exp": None}, MissingClaimError),
+    ({"iat": None}, MissingClaimError),
+    ({"exp": int(time.time()) - 300}, ExpiredTokenError),        # beyond the 120 s leeway
+    ({"iat": int(time.time()) + 300}, InvalidClaimError),        # issued in the future
+    ({"nonce": None}, MissingClaimError),                        # a nonce was sent
+    ({"nonce": "other"}, InvalidClaimError),
+])
+def test_validate_id_token_refusals(idp, profile_file, overrides, error):
+    with pytest.raises(error):
+        idp_client(profile_file).validate_id_token(id_token(**overrides), NONCE)
+
+
+def test_validate_id_token_leeway(idp, profile_file):
+    client = idp_client(profile_file)
+    now = int(time.time())
+    assert client.validate_id_token(id_token(exp=now - 60, iat=now + 60), NONCE)
+
+
+def test_validate_id_token_without_a_nonce_sent(idp, profile_file):
+    assert idp_client(profile_file).validate_id_token(id_token(nonce=None))["sub"] == "user-1"
+
+
+def test_validate_id_token_bad_signature(idp, profile_file):
+    forged = RSAKey.generate_key(2048, parameters={"kid": RSA_KEY.kid})  # same kid, other key
+    with pytest.raises(BadSignatureError):
+        idp_client(profile_file).validate_id_token(id_token(key=forged), NONCE)
+
+
+def test_validate_id_token_algorithm_not_allowed(idp, profile_file):
+    idp["keys"] = [RSA_KEY, EC_KEY]
+    with pytest.raises(UnsupportedAlgorithmError):  # RS256 only, by default
+        idp_client(profile_file).validate_id_token(id_token(key=EC_KEY, alg="ES256"), NONCE)
+
+
+def test_validate_id_token_algorithms_from_discovery(idp, profile_file):
+    idp["keys"] = [RSA_KEY, EC_KEY]
+    idp["meta"]["id_token_signing_alg_values_supported"] = ["ES256", "RS256"]
+    client = idp_client(profile_file)
+    assert client.validate_id_token(id_token(key=EC_KEY, alg="ES256"), NONCE)["sub"] == "user-1"
+
+
+def test_validate_id_token_algorithms_profile_override(idp, profile_file):
+    idp["keys"] = [RSA_KEY, EC_KEY]
+    idp["meta"]["id_token_signing_alg_values_supported"] = ["ES256", "RS256"]
+    client = idp_client(profile_file, id_token_signing_algs=["RS256"])
+    assert client.id_token_signing_algs == ["RS256"]
+    with pytest.raises(UnsupportedAlgorithmError):
+        client.validate_id_token(id_token(key=EC_KEY, alg="ES256"), NONCE)
+
+
+def test_id_token_signing_algs_choice():
+    assert id_token_signing_algs({}, {}) == ["RS256"]
+    assert id_token_signing_algs({}, {"id_token_signing_alg_values_supported": ["RS256", "PS256"]}) == \
+        ["RS256", "PS256"]
+    assert id_token_signing_algs({"id_token_signing_algs": "ES256"}, {}) == ["ES256"]
+    # unsigned and HMAC algorithms are never accepted, whatever the IdP advertises
+    assert id_token_signing_algs({}, {"id_token_signing_alg_values_supported": ["none", "HS256", "RS256"]}) == \
+        ["RS256"]
+    with pytest.raises(ValueError, match="No usable ID token signing algorithm"):
+        id_token_signing_algs({}, {"id_token_signing_alg_values_supported": ["none", "HS256"]})
+
+
+def test_rotated_key_fetches_the_key_set_again(idp, profile_file):
+    client = idp_client(profile_file)
+    client.validate_id_token(id_token(), NONCE)
+    assert idp["jwks_fetches"] == 1
+    idp["keys"] = [ROTATED_RSA_KEY]  # the IdP rotates its signing key
+    client._jwks_fetched_at -= 61
+    assert client.validate_id_token(id_token(key=ROTATED_RSA_KEY), NONCE)["sub"] == "user-1"
+    assert idp["jwks_fetches"] == 2
+
+
+def test_unknown_key_refetch_is_rate_limited(idp, profile_file):
+    client = idp_client(profile_file)
+    client.validate_id_token(id_token(), NONCE)
+    idp["keys"] = [ROTATED_RSA_KEY]
+    with pytest.raises(InvalidKeyIdError):  # the set was fetched under a minute ago
+        client.validate_id_token(id_token(key=ROTATED_RSA_KEY), NONCE)
+    assert idp["jwks_fetches"] == 1
+
+
+def test_unknown_key_after_refetch_is_refused(idp, profile_file):
+    client = idp_client(profile_file)
+    client.validate_id_token(id_token(), NONCE)
+    client._jwks_fetched_at -= 61
+    stranger = RSAKey.generate_key(2048, parameters={"kid": "unknown"})
+    with pytest.raises(InvalidKeyIdError):
+        client.validate_id_token(id_token(key=stranger), NONCE)
+    assert idp["jwks_fetches"] == 2  # fetched again once, not in a loop
+
+
+def test_jwks_and_discovery_fetches_use_the_timeout(discovery_response, profile_file, monkeypatch):
+    timeouts = []
+
+    def fake_get(url, timeout=None, **kwargs):
+        timeouts.append(timeout)
+        body = discovery_response if url.endswith("openid-configuration") else \
+            {"keys": [RSA_KEY.as_dict(private=False)]}
+        return SimpleNamespace(status_code=200, json=lambda: body, raise_for_status=lambda: None)
+    monkeypatch.setattr(requests, "get", fake_get)
+    client = idp_client(profile_file, http_timeout=7)
+    client._load_jwks()
+    assert timeouts == [7, 7]
 
 def test_introspect_and_validate_access_token(client, monkeypatch):
     # Setup introspection endpoint
@@ -222,6 +367,34 @@ def test_manual_endpoints(monkeypatch, dummy_profile, profile_file):
     assert oc.authorize_url == "https://issuer/auth"
     assert oc.introspect_url == "https://issuer/instrospect"
     assert oc.revocation_url == "https://issuer/token/revoke"
+
+
+def test_token_calls_pass_an_http_timeout(monkeypatch, client):
+    # Refresh, dependent-token and revocation calls can run while a session lock is held,
+    # so each must carry a timeout rather than wait on the IdP indefinitely.
+    seen = []
+
+    class RecordingSession(DummySession):
+        def refresh_token(self, url, **kwargs):
+            seen.append(("refresh", kwargs.get("timeout")))
+            return {"access_token": "at2", "expires_in": 3600}
+
+        def fetch_token(self, url, **kwargs):
+            seen.append(("fetch", kwargs.get("timeout")))
+            return {"access_token": "at"}
+
+        def revoke_token(self, url, token, token_type_hint, **kwargs):
+            seen.append(("revoke", kwargs.get("timeout")))
+            return SimpleNamespace(status_code=200)
+
+    monkeypatch.setattr(OIDCClient, "get_oauth_session", lambda self, **kw: RecordingSession())
+    client.revocation_url = "https://iss/revoke"
+    client.refresh_access_token("rt")
+    client.fetch_dependent_tokens("at", grant_type="urn:globus:auth:grant_type:dependent_token")
+    client.revoke_token("openid", "at")
+    assert seen == [("refresh", DEFAULT_IDP_HTTP_TIMEOUT), ("fetch", DEFAULT_IDP_HTTP_TIMEOUT),
+                    ("revoke", DEFAULT_IDP_HTTP_TIMEOUT)]
+    assert DEFAULT_IDP_HTTP_TIMEOUT == 15
 
 
 def test_revoke_token_success(monkeypatch, client):

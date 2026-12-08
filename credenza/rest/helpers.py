@@ -14,7 +14,9 @@
 # limitations under the License.
 #
 from __future__ import annotations
+import os
 import re
+import math
 import json
 import time
 import uuid
@@ -22,11 +24,16 @@ import hashlib
 import ipaddress
 import functools
 import logging
+import threading
 from typing import Optional, Mapping
 from flask import Response, request, jsonify, abort, current_app, make_response, g
 from publicsuffix2 import get_sld
-from ..telemetry import audit_event
-from ..api.auth.client.client_registry import ClientRegistry, ClientRecord, DEFAULT_CLIENT_AUTH_MAX_SESSION_TTL
+from ..telemetry import audit_event, audit_identity
+from ..api.auth.client.client_registry import (
+    ClientRegistry, ClientRecord, DEFAULT_CLIENT_AUTH_MAX_SESSION_TTL, load_client_registry
+)
+from ..api.auth.client.claim_requirements import unmet_claims
+from ..api.common.claim_mapper import get_claim_map_for_realm
 from ..api.auth.client.adapters.adapter import ProofContext, AdapterResult, AdapterAuthError, AdapterError
 from ..api.common import client_ip
 from ..api.common.errors import OAuthError
@@ -60,6 +67,107 @@ def limit_or_429(limiter, key, detail):
     return resp, remaining, reset_s
 
 
+_client_registry_reload_lock = threading.Lock()
+
+
+def parse_reload_interval(value) -> float:
+    """Validate CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL: a finite, non-negative number
+    of seconds; unset or 0 turns reloading off. The value arrives JSON-decoded, so
+    booleans and the JSON extensions NaN and Infinity are refused explicitly: NaN would
+    stat the file on every request and Infinity would never reload."""
+    if value is None or value == "":
+        return 0.0
+    if isinstance(value, bool):
+        raise ValueError(f"CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL must be a number of seconds, got {value!r}")
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL must be a number of seconds, got {value!r}")
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ValueError(f"CREDENZA_CLIENT_REGISTRY_RELOAD_INTERVAL must be a finite, non-negative number of "
+                         f"seconds, got {value!r}")
+    return seconds
+
+
+def client_registry_stamp(path: str) -> Optional[tuple]:
+    """Return what identifies a version of the registry file -- (mtime_ns, size, inode,
+    ctime_ns) -- or None if it cannot be stat'ed.
+
+    The mtime alone can miss a change: a writer that rewrites the file in place twice
+    within one timestamp tick (coarse filesystem timestamps) leaves the mtime unchanged.
+    The size and inode catch most such rewrites, and an atomic replace (as
+    credenza-manage does) always changes the inode.
+
+    The ctime covers a fix that leaves the contents alone. A file that failed to load
+    because the server could not read it (its mode, owner or SELinux label) is retried
+    only when the stamp changes, and chmod, chown and restorecon change only the ctime.
+    On Windows st_ctime is the creation time, so there such a fix is not seen.
+    """
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns
+
+
+def get_client_registry(app) -> ClientRegistry:
+    """
+    Return the client registry, reloading it from disk when it has changed.
+
+    create_app() always installs a registry (an empty one when the file is missing),
+    so this returns None only in an app built without one, as some tests do.
+
+    Reloading is opt-in: with CLIENT_REGISTRY_RELOAD_INTERVAL unset or 0 this returns
+    the registry loaded at startup. When it is set, the registry file is stat'ed at
+    most once per interval (process-wide, not per request) and reloaded through
+    load_client_registry() whenever its stamp (mtime, size, inode, ctime) differs from the
+    last one seen. A file that fails to load, including one that disappears between the
+    check and the load, is reported once per change and the last good registry keeps
+    serving.
+
+    The reload runs in the request that finds the check due. Requests never wait for
+    it: while one thread reloads, the others keep the current registry.
+    """
+    interval = app.config.get("CLIENT_REGISTRY_RELOAD_INTERVAL", 0)
+    if not interval:
+        return app.config.get("CLIENT_REGISTRY")
+
+    if time.monotonic() - app.config.get("_CLIENT_REGISTRY_CHECKED_AT", 0.0) < interval:
+        return app.config.get("CLIENT_REGISTRY")
+
+    if not _client_registry_reload_lock.acquire(blocking=False):
+        # another thread is checking or reloading right now
+        return app.config.get("CLIENT_REGISTRY")
+    try:
+        # another thread may have finished a check between the test above and the lock
+        now = time.monotonic()
+        if now - app.config.get("_CLIENT_REGISTRY_CHECKED_AT", 0.0) < interval:
+            return app.config.get("CLIENT_REGISTRY")
+        app.config["_CLIENT_REGISTRY_CHECKED_AT"] = now
+
+        path = app.config.get("CLIENT_REGISTRY_FILE", "config/client_registry.json")
+        stamp = client_registry_stamp(path)
+        if stamp is None or stamp == app.config.get("_CLIENT_REGISTRY_STAMP"):
+            return app.config.get("CLIENT_REGISTRY")
+
+        # Record the stamp before loading, so a file that fails to load is reported
+        # once rather than at every interval, and is retried when it changes again.
+        app.config["_CLIENT_REGISTRY_STAMP"] = stamp
+        try:
+            reloaded = load_client_registry(path, missing_ok=False)
+        except Exception as ex:
+            logger.error(f"Client registry reload from {path} failed; keeping the last good registry: {ex}")
+            audit_event("client_registry_reload_failed", path=path, error_type=type(ex).__name__)
+            return app.config.get("CLIENT_REGISTRY")
+
+        app.config["CLIENT_REGISTRY"] = reloaded
+        logger.info(f"Client registry reloaded from {path}: {len(reloaded.clients)} clients")
+        audit_event("client_registry_reloaded", path=path, client_count=len(reloaded.clients))
+        return reloaded
+    finally:
+        _client_registry_reload_lock.release()
+
+
 def validate_client(client_registry:ClientRegistry, proof_context:ProofContext):
     # Extract client_id: prefer Authorization Basic, else form client_id
     parsed = parse_basic_auth(request.headers.get("authorization"))
@@ -84,6 +192,33 @@ def validate_client(client_registry:ClientRegistry, proof_context:ProofContext):
         abort(401, description=OAuthError.UNAUTHORIZED_CLIENT)
 
     return client_rec
+
+
+def client_claims_unmet(client_rec: Optional[ClientRecord], userinfo: Optional[dict],
+                        realm: Optional[str]) -> list:
+    """Names of the claims in client_rec.required_claims that userinfo does not satisfy.
+
+    Empty when the client has no requirement (or there is no client record) or the
+    subject satisfies it. The one check behind every stage that issues a token to a
+    client (ADR-0002 Addendum A): the login callbacks and /token.
+    """
+    if client_rec is None or not client_rec.required_claims:
+        return []
+    claim_map = get_claim_map_for_realm(realm, current_app.config.get("IDP_CLAIM_MAPS"))
+    return unmet_claims(client_rec.required_claims, userinfo or {}, claim_map)
+
+
+def audit_client_claims_denied(client_rec: ClientRecord, userinfo: Optional[dict], realm: Optional[str],
+                               stage: str, unmet: list, **fields) -> None:
+    """Record a refusal by client_claims_unmet(): the claim names that failed, never their values."""
+    audit_event("client_claims_denied",
+                request_id=get_request_id(),
+                client_id=client_rec.client_id,
+                realm=realm,
+                **audit_identity(userinfo, realm),
+                stage=stage,
+                unmet_claims=unmet,
+                **fields)
 
 
 def validate_grant_type(proof_context: ProofContext, client_rec: Optional[ClientRecord]) -> GrantType:
@@ -242,6 +377,26 @@ def get_cookie_domain() -> Optional[str]:
         return configured.strip()
 
     return None
+
+
+def set_auth_cache_headers(response, has_cookie, has_auth):
+    """
+    Force a private/no-store cache policy on any auth-bearing response.
+
+    Applies whenever the request carried a session cookie or an Authorization
+    header, since either can make the response vary per-principal; Vary
+    reflects whichever of the two was actually present.
+    """
+    if has_cookie or has_auth:
+        response.headers["Cache-Control"] = "private, no-store, must-revalidate"
+        response.headers["Pragma"] = "no-cache"
+        vary = []
+        if has_cookie:
+            vary.append("Cookie")
+        if has_auth:
+            vary.append("Authorization")
+        response.headers["Vary"] = ", ".join(vary)
+    return response
 
 
 def is_browser_client(req):  # pragma: no cover

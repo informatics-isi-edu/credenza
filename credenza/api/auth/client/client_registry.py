@@ -24,6 +24,7 @@ from ...common.validators import validate_bounded
 from ...common.util import validate_resource_string, normalize_str_list
 from ...common.grant_type import GrantType
 from ..client import DEFAULT_CLIENT_AUTH_MAX_SESSION_TTL, DEFAULT_CLIENT_AUTH_MAX_ABSOLUTE_LIFETIME
+from .claim_requirements import validate_required_claims
 from .adapters.adapter import (
     AdapterConfig,
     AdapterInterface,
@@ -37,6 +38,15 @@ RE_CLIENT_REALM = re.compile(r"^urn:credenza:realm:client:[A-Za-z0-9._%\-]{1,256
 RE_REALM_SHORT = re.compile(r"^[A-Za-z0-9._\-]{1,256}$")
 MAX_RESOURCE_LEN = 1024
 MIN_RESOURCE_LEN = 3
+
+# Claims every active introspection response carries: the RFC 7662 structural fields plus
+# Credenza's identity model (rest/session.py:session_identity_claims). A client's
+# introspection_include_claims may not name any of these.
+INTROSPECTION_RESERVED_CLAIMS = frozenset({
+    "active", "iss", "sub", "aud", "exp", "iat", "token_type", "scope", "client_id",
+    "preferred_username", "full_name", "email", "email_verified", "id", "userid",
+    "groups", "roles", "identities",
+})
 
 
 def _normalize_grant_type(value: str) -> str:
@@ -211,6 +221,7 @@ class ClientRecord:
     allowed_auth_methods: List[str] = field(default_factory=list)
     allowed_redirect_uris: List[str] = field(default_factory=list)
     allowed_introspection_resources: List[str] = field(default_factory=list)
+    introspection_include_claims: List[str] = field(default_factory=list)
     allowed_token_exchange_targets: List[str] = field(default_factory=list)
     max_session_ttl_seconds: Optional[int] = DEFAULT_CLIENT_AUTH_MAX_SESSION_TTL
     absolute_session_lifetime_seconds: Optional[int] = DEFAULT_CLIENT_AUTH_MAX_ABSOLUTE_LIFETIME
@@ -219,6 +230,12 @@ class ClientRecord:
     require_consent: bool = False
     consent_display_name: str = ""
     consent_labels: Dict[str, str] = field(default_factory=dict)
+
+    # Per-client claim requirement (ADR-0002 Addendum A): claim name -> required value or
+    # list of accepted values; see claim_requirements.py. denied_message is plain text shown
+    # on the page that refuses a subject who does not satisfy it.
+    required_claims: Dict[str, Any] = field(default_factory=dict)
+    denied_message: str = ""
 
     # Fingerprint of static client config (computed by loader)
     fingerprint: Optional[str] = None
@@ -283,6 +300,26 @@ class ClientRecord:
                                validate_resources_list(self.allowed_introspection_resources))
         except ValueError as ex:
             raise ValueError(f"invalid allowed_introspection_resources for client={self.client_id}: {ex}") from ex
+
+        # validate introspection_include_claims: plain claim names, none of which may shadow a
+        # claim Credenza always emits (the identity model or the RFC 7662 structural fields)
+        try:
+            include_claims = normalize_str_list(self.introspection_include_claims)
+        except ValueError as ex:
+            raise ValueError(f"invalid introspection_include_claims for client={self.client_id}: {ex}") from ex
+        reserved = sorted(set(include_claims) & INTROSPECTION_RESERVED_CLAIMS)
+        if reserved:
+            raise ValueError(
+                f"introspection_include_claims for client={self.client_id} names claims that "
+                f"introspection always emits: {reserved}"
+            )
+        object.__setattr__(self, "introspection_include_claims", include_claims)
+
+        # validate required_claims (any claim name; see claim_requirements.py)
+        object.__setattr__(self, "required_claims",
+                           validate_required_claims(self.required_claims, self.client_id))
+        if not isinstance(self.denied_message, str):
+            raise ValueError(f"denied_message for client={self.client_id} must be a string")
 
     @property
     def adapter_name(self) -> str:
@@ -422,9 +459,14 @@ def fingerprint_client_record(client_rec: ClientRecord) -> str:
     return hashlib.sha256(js.encode("utf-8")).hexdigest()
 
 
-def load_client_registry(path: str) -> ClientRegistry:
+def load_client_registry(path: str, *, missing_ok: bool = True) -> ClientRegistry:
     """
     Load client registry JSON from `path` and instantiate adapters.
+
+    A missing file yields an empty registry when `missing_ok` is true (the default,
+    used at startup, where a deployment may have no registry at all) and raises
+    FileNotFoundError otherwise (used when reloading a running registry, where a file
+    that vanishes mid-reload must not replace every client with none).
 
     Keyed input expected:
       - top-level `clients` MUST be an object mapping client_key -> client-spec
@@ -446,6 +488,8 @@ def load_client_registry(path: str) -> ClientRegistry:
         with open(path, "r", encoding="utf-8") as fh:
             registry_data = json.load(fh)
     except FileNotFoundError:
+        if not missing_ok:
+            raise
         logger.error(f"client registry file not found at {path}; returning empty registry")
         return ClientRegistry(version="0", clients={})
 
@@ -523,12 +567,16 @@ def load_client_registry(path: str) -> ClientRegistry:
             allowed_auth_methods=list(spec.get("allowed_auth_methods") or []),
             allowed_redirect_uris=list(spec.get("allowed_redirect_uris") or []),
             allowed_introspection_resources=list(spec.get("allowed_introspection_resources") or []),
+            introspection_include_claims=list(spec.get("introspection_include_claims") or []),
             allowed_token_exchange_targets=list(spec.get("allowed_token_exchange_targets") or []),
             max_session_ttl_seconds=spec.get("max_session_ttl_seconds"),
             absolute_session_lifetime_seconds=spec.get("absolute_session_lifetime_seconds"),
             require_consent=bool(spec.get("require_consent", False)),
             consent_display_name=str(spec.get("consent_display_name") or ""),
             consent_labels={str(k): str(v) for k, v in consent_labels_spec.items()},
+            # not "or {}": a wrong-typed value such as [] must reach the validator and fail
+            required_claims=spec.get("required_claims", {}),
+            denied_message=spec.get("denied_message", ""),
         )
 
         # Compute fingerprint for static portions and attach it (dataclasses.replace returns a new instance)
