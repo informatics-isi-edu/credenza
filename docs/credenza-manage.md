@@ -483,6 +483,21 @@ only a restart ends its sessions. Records are read without ever being changed: i
 can be read, the encryption setting or key is not the server's, and the command stops
 without touching anything.
 
+**In a container:** the tool reads the store's credentials the way the server does, from
+`credenza.env` and the environment. When a container's entrypoint puts secrets into the
+server's environment only (for example a database password read from `/run/secrets/`
+and referenced from `credenza.env` as `${CREDENZA_DB_PASSWORD}`), a `docker exec` shell
+does not have them: the `session` commands then fail to authenticate to the store
+(Redis reports `AuthenticationError: invalid username-password pair`) or cannot decrypt
+its records. The `client` commands are unaffected; they read only the registry. Set the
+same variables in the shell first, for example:
+
+```sh
+docker exec <container> bash -c 'export CREDENZA_DB_PASSWORD="$(tr -d "\r\n" < /run/secrets/credenza_db_password)" CREDENZA_ENCRYPTION_KEY="$(tr -d "\r\n" < /run/secrets/credenza_encryption_key)"; credenza-manage session list --client <client_id>'
+```
+
+The secret file names depend on the deployment; use the ones its entrypoint reads.
+
 ### Registries Generated at Deploy Time
 
 When deployment tooling writes the registry from a template, the template (or the secret
